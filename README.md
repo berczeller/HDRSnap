@@ -26,7 +26,7 @@ Every capture tool I tried treated my HDR desktop as SDR, and my screenshots cam
 
 ## Install
 
-1. Download `HDRSnap-0.3.2-setup.exe` or `HDRSnap-0.3.2-portable.zip` from [Releases](https://github.com/berczeller/HDRSnap/releases).
+1. Download `HDRSnap-0.4.0-setup.exe` or `HDRSnap-0.4.0-portable.zip` from [Releases](https://github.com/berczeller/HDRSnap/releases).
 2. Run the installer, or extract the zip anywhere and run `HDRSnap.exe`.
 
 The installer sets it up for your user without an admin prompt (all users is an option), with Start menu entries and an uninstaller. Settings and logs go to `%APPDATA%\HDRSnap`, screenshots to `Pictures\HDRSnap` and recordings to `Videos\HDRSnap`. The portable version keeps settings and captures in its own folder. Outside those folders, HDRSnap only writes the optional start-with-Windows entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. `SHA256SUMS.txt` on the release page has the checksums.

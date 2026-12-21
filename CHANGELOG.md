@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- HDRSnap warns you if a selected audio source fails.
+- The recording log includes capture time, repeated frames and encoder queue usage.
+
+### Changed
+- Screenshots and microphone detection run in the background.
+- Recording reuses capture buffers and limits queued audio and video.
+- The raw EXR setting explains that it saves entire HDR monitors.
+
+### Fixed
+- Interrupted recordings keep recoverable footage. Failed GIF conversions keep the intermediate video.
+- The tray shows when a recording is saving. Reported video duration excludes setup and conversion time.
+
 ## [0.3.2] - 2026-11-20
 
 ### Fixed
@@ -39,6 +54,7 @@ All notable changes to this project are documented here. The format follows Keep
 - Dropped frames are made up with repeats, so videos are never shorter than real time.
 - With FFmpeg 7.x, recordings with audio stalled the video for about 5 s at the start.
 
+[0.4.0]: https://github.com/berczeller/HDRSnap/releases/tag/0.4.0
 [0.3.2]: https://github.com/berczeller/HDRSnap/releases/tag/0.3.2
 [0.3.1]: https://github.com/berczeller/HDRSnap/releases/tag/0.3.1
 [0.3.0]: https://github.com/berczeller/HDRSnap/tree/0.3.0
