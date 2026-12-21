@@ -6,7 +6,7 @@
 use hdrsnap_core::audio::{downmix_to_stereo, Timeline};
 use hdrsnap_core::encoders::AudioInput;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -151,7 +151,7 @@ pub struct AudioStream {
 
 impl AudioStream {
     /// Open the device and the pipe. Audio is discarded until `begin`.
-    pub fn start(source: Source) -> Result<Self, String> {
+    pub fn start(source: Source, status: Arc<Mutex<hdrsnap_core::recording::Status>>) -> Result<Self, String> {
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let pipe_name = format!(r"\\.\pipe\hdrsnap-{}-{}-{}", std::process::id(), source.tag(), COUNTER.fetch_add(1, Ordering::Relaxed));
         let stop = Arc::new(AtomicBool::new(false));
@@ -174,7 +174,7 @@ impl AudioStream {
         if h.is_invalid() {
             return Err(format!("audio pipe: {}", windows::core::Error::from_thread()));
         }
-        let (tx, rx) = channel::<Vec<u8>>();
+        let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(192);
         let writer = {
             let (h, c2) = (PipeHandle(h.0 as isize), connected.clone());
             std::thread::spawn(move || pipe_writer(h, rx, c2))
@@ -184,9 +184,11 @@ impl AudioStream {
         let capture = {
             let (src, st, sa) = (source.clone(), stop.clone(), start_at.clone());
             std::thread::spawn(move || {
-                if let Err(e) = capture_thread(&src, &st, &sa, tx, &ready_tx) {
+                if let Err(e) = capture_thread(&src, &st, &sa, tx, &ready_tx, &status) {
                     log!("{} capture: {e}", src.title());
-                    let _ = ready_tx.try_send(Err(e));
+                    if ready_tx.try_send(Err(e)).is_err() && !st.load(Ordering::Relaxed) {
+                        status.lock().unwrap().warnings.push(format!("{} stopped. Audio may be incomplete.", src.title()));
+                    }
                 }
             })
         };
@@ -229,7 +231,7 @@ impl AudioStream {
     pub fn finish(&mut self) {
         self.request_stop();
         if let Some(c) = self.capture.take() {
-            let _ = c.join();
+            join_bounded(c);
         }
         if !self.connected.load(Ordering::SeqCst) {
             // ffmpeg never opened the pipe (it failed early): connect ourselves
@@ -249,9 +251,21 @@ impl AudioStream {
             }
         }
         if let Some(w) = self.writer.take() {
-            let _ = w.join();
+            join_bounded(w);
         }
     }
+}
+
+fn join_bounded(thread: JoinHandle<()>) {
+    let start = Instant::now();
+    while !thread.is_finished() {
+        if start.elapsed() > Duration::from_secs(2) {
+            log!("audio worker did not shut down in time");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = thread.join();
 }
 
 impl Drop for AudioStream {
@@ -260,7 +274,7 @@ impl Drop for AudioStream {
     }
 }
 
-fn pipe_writer(h: PipeHandle, rx: Receiver<Vec<u8>>, connected: Arc<AtomicBool>) {
+fn pipe_writer(h: PipeHandle, rx: Receiver<(u64, Vec<u8>)>, connected: Arc<AtomicBool>) {
     let h = HANDLE(h.0 as *mut _);
     unsafe {
         match ConnectNamedPipe(h, None) {
@@ -273,7 +287,16 @@ fn pipe_writer(h: PipeHandle, rx: Receiver<Vec<u8>>, connected: Arc<AtomicBool>)
             }
         }
         connected.store(true, Ordering::SeqCst);
-        for buf in rx {
+        let zeros = [0; 8192];
+        for (mut gap, buf) in rx {
+            while gap > 0 {
+                let n = gap.min(zeros.len() as u64);
+                if WriteFile(h, Some(&zeros[..n as usize]), None, None).is_err() {
+                    let _ = CloseHandle(h);
+                    return;
+                }
+                gap -= n;
+            }
             if WriteFile(h, Some(&buf), None, None).is_err() {
                 break; // ffmpeg went away; drain nothing more
             }
@@ -287,8 +310,9 @@ fn capture_thread(
     src: &Source,
     stop: &AtomicBool,
     start_at: &Mutex<Option<Instant>>,
-    tx: Sender<Vec<u8>>,
+    tx: SyncSender<(u64, Vec<u8>)>,
     ready: &std::sync::mpsc::SyncSender<Result<u32, String>>,
+    status: &Mutex<hdrsnap_core::recording::Status>,
 ) -> Result<(), String> {
     fn e(what: &'static str) -> impl Fn(windows::core::Error) -> String {
         move |err| format!("{what}: {err}")
@@ -301,6 +325,7 @@ fn capture_thread(
             Source::Microphone(id) if !id.is_empty() => match en.GetDevice(&HSTRING::from(id.as_str())) {
                 Ok(d) => d,
                 Err(err) => {
+                    status.lock().unwrap().warnings.push("Selected microphone unavailable. Using the Windows default.".into());
                     log!("microphone {id} not available ({err}), using the default one");
                     en.GetDefaultAudioEndpoint(eCapture, eConsole).map_err(e("no microphone"))?
                 }
@@ -326,10 +351,31 @@ fn capture_thread(
         let mut t0 = None;
         let mut samples = Vec::new();
         let mut stereo = Vec::new();
-        let send_silence = |frames: u64| {
-            if frames > 0 {
-                let _ = tx.send(vec![0u8; frames as usize * 8]);
+        let mut gap = 0u64;
+        let mut lost = 0u64;
+        let mut warned = false;
+        let mut send = |pad: u64, b: Vec<u8>| -> Result<(), String> {
+            gap = gap.saturating_add(pad * 8);
+            if gap == 0 && b.is_empty() {
+                return Ok(());
             }
+            let n = b.len() as u64;
+            match tx.try_send((gap, b)) {
+                Ok(()) => gap = 0,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    gap += n;
+                    lost += n;
+                    if !warned {
+                        status.lock().unwrap().warnings.push(format!("{} lagged. Some audio may be silent.", src.title()));
+                        warned = true;
+                    }
+                }
+                Err(_) => return Err("Audio pipe closed".into()),
+            }
+            if gap > fmt.rate as u64 * 8 * 5 {
+                return Err("Audio queue stalled".into());
+            }
+            Ok(())
         };
         let result = loop {
             if stop.load(Ordering::SeqCst) {
@@ -363,25 +409,31 @@ fn capture_thread(
                         downmix_to_stereo(&samples, fmt.channels, &mut stereo);
                     }
                     let (pad, skip) = tl.place(frames as u64, t0.elapsed().as_secs_f64());
-                    send_silence(pad);
+
                     let keep = &stereo[(skip as usize * 2).min(stereo.len())..];
                     if !keep.is_empty() {
                         let mut b = Vec::with_capacity(keep.len() * 4);
                         for s in keep {
                             b.extend_from_slice(&s.to_le_bytes());
                         }
-                        let _ = tx.send(b);
+                        send(pad, b)?;
+                    } else {
+                        send(pad, Vec::new())?;
                     }
                 }
                 let _ = cap.ReleaseBuffer(frames);
             }
             if let (Some(t0), false) = (t0, got) {
-                send_silence(tl.idle(t0.elapsed().as_secs_f64()));
+                send(tl.idle(t0.elapsed().as_secs_f64()), Vec::new())?;
             }
         };
         if let Some(t0) = t0 {
-            send_silence(tl.finish(t0.elapsed().as_secs_f64()));
+            let elapsed = t0.elapsed().as_secs_f64();
+            let drift = 1000.0 * (tl.written() as f64 / fmt.rate as f64 - elapsed);
+            log!("{} audio clock offset before final padding: {drift:.2} ms", src.title());
+            send(tl.finish(elapsed), Vec::new())?;
         }
+        log!("{} audio: {} samples replaced with silence, pending gap {} bytes", src.title(), lost / 8, gap);
         let _ = client.Stop();
         result
     }

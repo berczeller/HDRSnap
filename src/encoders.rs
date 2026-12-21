@@ -261,7 +261,7 @@ pub fn live_args(job: &EncodeJob) -> Vec<String> {
     a.push(job.ffmpeg_input_pix_fmt.into());
     a.extend(["-s".into(), format!("{}x{}", job.width, job.height)]);
     a.extend(["-framerate".into(), job.fps.to_string()]);
-    a.extend(["-thread_queue_size".into(), "64".into(), "-i".into(), "-".into()]);
+    a.extend(["-thread_queue_size".into(), "12".into(), "-i".into(), "-".into()]);
     let audio = if job.container == Gif { &[][..] } else { job.audio };
     for inp in audio {
         a.extend(
@@ -279,7 +279,7 @@ pub fn live_args(job: &EncodeJob) -> Vec<String> {
                 "-ch_layout",
                 "stereo",
                 "-thread_queue_size",
-                "4096",
+                "512",
                 "-i",
                 &inp.path,
             ]
@@ -316,14 +316,14 @@ pub fn live_args(job: &EncodeJob) -> Vec<String> {
             a.extend(s(&["-usage", "realtime", "-cpu-used", "8", "-row-mt", "1", "-crf", &qv, "-b:v", "0", "-pix_fmt", "yuv420p"]))
         }
     }
-    if e.codec == "hevc" && job.container == Mp4 {
+    if e.codec == "hevc" && job.container == Mp4 && !job.output.ends_with(".mkv") {
         a.extend(s(&["-tag:v", "hvc1"])); // plays in Windows/Apple players
     }
     // Keyframe every 2 s so seeking works well.
     a.extend(["-g".into(), (job.fps * 2).to_string()]);
     a.extend(s(&["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]));
     a.extend(audio_args(audio, job.audio_tracks, job.container));
-    if job.container == Mp4 {
+    if job.container == Mp4 && !job.output.ends_with(".mkv") {
         a.extend(s(&["-movflags", "+faststart"]));
     }
     a.push(job.output.into());
@@ -478,7 +478,7 @@ mod tests {
             AudioInput { path: r"\\.\pipe\mic".into(), sample_rate: 44100, title: "Microphone".into() },
         ];
         let m = audio_job(&ins, AudioTracks::Mixed, Mp4).join(" ");
-        assert!(m.contains(r"-ar 44100 -ch_layout stereo -thread_queue_size 4096 -i \\.\pipe\mic"));
+        assert!(m.contains(r"-ar 44100 -ch_layout stereo -thread_queue_size 512 -i \\.\pipe\mic"));
         assert!(m.contains("[1:a][2:a]amix=inputs=2"));
         assert!(m.contains("-map 0:v -filter_complex"));
         assert!(m.contains("-map [aout] -c:a aac"));

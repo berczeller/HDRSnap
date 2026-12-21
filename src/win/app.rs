@@ -29,6 +29,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAIN_CLASS: PCWSTR = w!("HDRSnapMessageWindow");
 
 const WM_TRAY: u32 = WM_APP + 1;
+const WM_READY: u32 = WM_APP + 4;
+type Ready = (Settings, PathBuf, bool, Result<Capture, String>);
 const WM_CAPTURE_DONE: u32 = WM_APP + 2;
 const WM_RECORD_DONE: u32 = WM_APP + 3;
 const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
@@ -316,6 +318,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            WM_READY => {
+                let (s, dir, region, cap) = *Box::from_raw(lp.0 as *mut Ready);
+                select_and_save(s, dir, region, cap);
+                LRESULT(0)
+            }
             WM_CAPTURE_DONE => {
                 let out = Box::from_raw(lp.0 as *mut Outcome);
                 finish_capture(*out);
@@ -446,8 +453,9 @@ fn hk_label(s: &str) -> String {
 }
 
 fn show_menu(hwnd: HWND) {
-    let (s, recording, has_ffmpeg) =
-        with_app(|a| (a.settings.clone(), a.recording.as_ref().map(|r| r.rec.started), record::ffmpeg_path(&a.exe_dir).is_some()));
+    let (s, recording, has_ffmpeg) = with_app(|a| {
+        (a.settings.clone(), a.recording.as_ref().map(|r| r.rec.status.lock().unwrap().phase), record::ffmpeg_path(&a.exe_dir).is_some())
+    });
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add = |id: usize, text: &str, enabled: bool| {
@@ -463,7 +471,12 @@ fn show_menu(hwnd: HWND) {
         add(CMD_REGION, &format!("Capture region\t{}", hk_label(&s.hotkey_region)), true);
         add(CMD_FULL, &format!("Capture full screen\t{}", hk_label(&s.hotkey_fullscreen)), true);
         sep();
-        if let Some(t) = recording {
+        use hdrsnap_core::recording::Phase;
+        if let Some(Phase::Finalizing) = recording {
+            add(CMD_REC_STOP, "Saving recording...", false);
+        } else if let Some(Phase::Starting) = recording {
+            add(CMD_REC_STOP, "Cancel recording", true);
+        } else if let Some(Phase::Capturing(t)) = recording {
             let secs = t.elapsed().as_secs();
             add(CMD_REC_STOP, &format!("Stop recording ({}:{:02})", secs / 60, secs % 60), true);
         } else {
@@ -614,12 +627,14 @@ fn log_displays() {
     }
 }
 
-fn post_box_to<T>(hwnd_raw: isize, msg: u32, v: T) {
+fn post_box_to<T>(hwnd_raw: isize, msg: u32, v: T) -> bool {
     let p = Box::into_raw(Box::new(v));
     unsafe {
         if PostMessageW(Some(HWND(hwnd_raw as _)), msg, WPARAM(0), LPARAM(p as isize)).is_err() {
             drop(Box::from_raw(p));
+            return false;
         }
+        true
     }
 }
 
@@ -673,19 +688,30 @@ fn capture_screens(s: &Settings, all: bool) -> Result<Capture, String> {
 
 fn screenshot(region: bool) {
     let (s, exe_dir, busy, in_overlay) = with_app(|a| (a.settings.clone(), a.exe_dir.clone(), a.busy.clone(), a.in_overlay));
-    if in_overlay || busy.load(Ordering::SeqCst) {
+    if in_overlay || busy.swap(true, Ordering::SeqCst) {
         return;
     }
-    let t0 = Instant::now();
-    let mut cap = match capture_screens(&s, region) {
+    let hwnd = with_app(|a| a.hwnd.0 as isize);
+    std::thread::spawn(move || {
+        let t = Instant::now();
+        let cap = std::panic::catch_unwind(|| capture_screens(&s, region)).unwrap_or_else(|_| Err("Screenshot worker failed".into()));
+        log!("captured in {} ms", t.elapsed().as_millis());
+        if !post_box_to(hwnd, WM_READY, (s, exe_dir, region, cap)) {
+            busy.store(false, Ordering::Release);
+        }
+    });
+}
+fn select_and_save(s: Settings, exe_dir: PathBuf, region: bool, cap: Result<Capture, String>) {
+    let busy = with_app(|a| a.busy.clone());
+    let mut cap = match cap {
         Ok(c) => c,
         Err(e) => {
+            busy.store(false, Ordering::Release);
             log!("capture failed: {e}");
             balloon("Screenshot failed", &e);
             return;
         }
     };
-    log!("captured in {} ms", t0.elapsed().as_millis());
     if region {
         let rects: Vec<RECT> = display::enumerate().map(|m| m.iter().map(|m| m.rect).collect()).unwrap_or_default();
         with_app(|a| a.in_overlay = true);
@@ -696,13 +722,14 @@ fn screenshot(region: bool) {
             "Drag to select  ·  Click a window  ·  Enter: whole monitor  ·  Esc: cancel",
         );
         with_app(|a| a.in_overlay = false);
-        let Some(r) = sel else { return };
+        let Some(r) = sel else {
+            busy.store(false, Ordering::Release);
+            return;
+        };
         let (x, y) = ((r.left - cap.origin.0) as usize, (r.top - cap.origin.1) as usize);
         cap.image = cap.image.crop(x, y, (r.right - r.left) as usize, (r.bottom - r.top) as usize);
     }
-    if busy.swap(true, Ordering::SeqCst) {
-        return;
-    }
+
     let hwnd_raw = with_app(|a| a.hwnd.0 as isize);
     std::thread::spawn(move || {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_capture(&s, &exe_dir, cap)))
@@ -805,7 +832,7 @@ fn toggle_record(region: bool) {
         return;
     }
     let (s, exe_dir, in_overlay, starting) = with_app(|a| (a.settings.clone(), a.exe_dir.clone(), a.in_overlay, a.starting_record));
-    if in_overlay || starting {
+    if in_overlay || starting || (region && with_app(|a| a.busy.load(Ordering::Acquire))) {
         return;
     }
     let Some(ffmpeg) = record::ffmpeg_path(&exe_dir) else {
@@ -837,7 +864,9 @@ fn toggle_record(region: bool) {
             "Select the area to record  ·  Click a window  ·  Enter: whole monitor  ·  Esc: cancel",
         );
         with_app(|a| a.in_overlay = false);
-        let Some(r) = sel else { return };
+        let Some(r) = sel else {
+            return;
+        };
         let center = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
         let idx = monitors.iter().position(|m| monitor_at(std::slice::from_ref(m), center).is_some()).unwrap_or(0);
         let m = &monitors[idx].rect;
@@ -874,13 +903,18 @@ fn toggle_record(region: bool) {
         a.hwnd.0 as isize
     });
     let cfg = RecordConfig { device_name: mon.device_name.clone(), region: rect, settings: s, exe_dir, ffmpeg, output };
-    let rec = record::start(cfg, Box::new(move |r| post_box_to(hwnd_raw, WM_RECORD_DONE, r)));
+    let rec = record::start(
+        cfg,
+        Box::new(move |r| {
+            post_box_to(hwnd_raw, WM_RECORD_DONE, r);
+        }),
+    );
     let border = if show_border { Border::show(rect) } else { None };
     with_app(|a| {
         a.starting_record = false;
         a.recording = Some(Recording { rec, _border: border });
     });
-    set_tray("Recording... click the icon to stop");
+    set_tray("Starting recording...");
     unsafe {
         SetTimer(Some(with_app(|a| a.hwnd)), TIMER_REC_TIP, 1000, None);
     }
@@ -934,13 +968,28 @@ fn stop_recording() {
 }
 
 fn update_record_tooltip() {
-    if let Some(t) = with_app(|a| a.recording.as_ref().map(|r| r.rec.started)) {
-        let s = t.elapsed().as_secs();
-        set_tray(&format!("Recording {}:{:02} - click to stop", s / 60, s % 60));
+    use hdrsnap_core::recording::Phase;
+    if let Some(status) = with_app(|a| a.recording.as_ref().map(|r| r.rec.status.clone())) {
+        let (phase, warnings) = {
+            let mut s = status.lock().unwrap();
+            (s.phase, std::mem::take(&mut s.warnings))
+        };
+        match phase {
+            Phase::Starting => set_tray("Starting recording..."),
+            Phase::Finalizing => set_tray("Saving recording..."),
+            Phase::Capturing(t) => {
+                let s = t.elapsed().as_secs();
+                set_tray(&format!("Recording {}:{:02} - click to stop", s / 60, s % 60));
+            }
+        }
+        if !warnings.is_empty() {
+            balloon("Recording warning", &warnings.join("\n"));
+        }
     }
 }
 
 fn finish_recording(r: Result<RecordResult, String>) {
+    let pending = with_app(|a| a.recording.as_ref().map(|r| r.rec.status.lock().unwrap().warnings.join("\n")).unwrap_or_default());
     let hwnd = with_app(|a| {
         a.recording = None; // drops the border
         a.hwnd
@@ -955,7 +1004,11 @@ fn finish_recording(r: Result<RecordResult, String>) {
                 a.last_file = Some(res.path.clone());
                 a.settings.show_notification
             });
-            if notify {
+            if let Some(warning) = res.warning {
+                balloon("Partial recording saved", &format!("{warning}\n{}\n{pending}", res.path.display()));
+            } else if !pending.is_empty() {
+                balloon("Recording saved with warnings", &pending);
+            } else if notify {
                 let name = res.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 log!("recording finished via {}", res.method);
                 let mut text = format!("{name}\n{:.0}s · {}{}", res.seconds, res.encoder, if res.hdr { " · HDR tone mapped" } else { "" });

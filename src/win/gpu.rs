@@ -249,6 +249,7 @@ pub struct Converter {
     pub out_h: u32,
     frame: usize,
     hist_frame: usize,
+    pub readback: std::time::Duration,
 }
 
 impl Converter {
@@ -346,6 +347,7 @@ impl Converter {
                 out_h,
                 frame: 0,
                 hist_frame: 0,
+                readback: std::time::Duration::ZERO,
             })
         }
     }
@@ -458,7 +460,9 @@ impl Converter {
             }
             self.frame += 1;
             if self.frame >= RING {
+                let started = std::time::Instant::now();
                 self.read_slot(self.frame % RING, out)?;
+                self.readback += started.elapsed();
                 return Ok(hist_result);
             }
             Ok(hist_result)

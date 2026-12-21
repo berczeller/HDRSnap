@@ -223,37 +223,81 @@ fn rotate_to_desktop(f: Frame, rot: DXGI_MODE_ROTATION) -> Frame {
 // GDI fallback (SDR only; on HDR monitors Windows gives a clipped SDR image)
 
 pub fn capture_gdi(rect: &RECT) -> Result<Frame> {
-    let w = (rect.right - rect.left).max(1);
-    let h = (rect.bottom - rect.top).max(1);
-    unsafe {
-        let screen = GetDC(None);
-        let mem = CreateCompatibleDC(Some(screen));
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+    let session = GdiSession::new(*rect)?;
+    let mut data = Vec::new();
+    session.grab(&mut data)?;
+    Ok(Frame { width: session.w as usize, height: session.h as usize, pixels: Pixels::Bgra8(data) })
+}
+
+pub struct GdiSession {
+    screen: HDC,
+    mem: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *const u8,
+    rect: RECT,
+    w: i32,
+    h: i32,
+}
+impl GdiSession {
+    pub fn new(rect: RECT) -> Result<Self> {
+        let (w, h) = ((rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1));
+        unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return Err(windows::core::Error::from_thread());
+            }
+            let mem = CreateCompatibleDC(Some(screen));
+            let mut s = Self { screen, mem, bmp: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null(), rect, w, h };
+            if mem.is_invalid() {
+                return Err(windows::core::Error::from_thread());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let result: Result<Vec<u8>> = (|| {
-            let bmp = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let old = SelectObject(mem, bmp.into());
-            let r = BitBlt(mem, 0, 0, w, h, Some(screen), rect.left, rect.top, SRCCOPY | CAPTUREBLT);
-            let data = if r.is_ok() { Some(std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec()) } else { None };
-            SelectObject(mem, old);
-            let _ = DeleteObject(bmp.into());
-            r?;
-            Ok(data.unwrap())
-        })();
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        Ok(Frame { width: w as usize, height: h as usize, pixels: Pixels::Bgra8(result?) })
+            };
+            let mut bits = std::ptr::null_mut();
+            s.bmp = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            s.bits = bits.cast();
+            s.old = SelectObject(mem, s.bmp.into());
+            if s.old.is_invalid() || s.bits.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
+            Ok(s)
+        }
+    }
+    pub fn grab(&self, out: &mut Vec<u8>) -> Result<()> {
+        unsafe {
+            BitBlt(self.mem, 0, 0, self.w, self.h, Some(self.screen), self.rect.left, self.rect.top, SRCCOPY | CAPTUREBLT)?;
+            GdiFlush().ok()?;
+            out.clear();
+            out.extend_from_slice(std::slice::from_raw_parts(self.bits, self.w as usize * self.h as usize * 4));
+            Ok(())
+        }
+    }
+}
+impl Drop for GdiSession {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old.is_invalid() {
+                SelectObject(self.mem, self.old);
+            }
+            if !self.bmp.is_invalid() {
+                let _ = DeleteObject(self.bmp.into());
+            }
+            if !self.mem.is_invalid() {
+                let _ = DeleteDC(self.mem);
+            }
+            ReleaseDC(None, self.screen);
+        }
     }
 }
 

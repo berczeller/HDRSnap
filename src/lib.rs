@@ -5,5 +5,6 @@ pub mod audio;
 pub mod encoders;
 pub mod hotkey;
 pub mod imageio;
+pub mod recording;
 pub mod settings;
 pub mod tonemap;

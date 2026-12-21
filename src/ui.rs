@@ -6,7 +6,7 @@
 //! told to reload, so nothing needs a restart.
 
 use crate::win::app::{MAIN_CLASS, MSG_RELOAD, MSG_SUSPEND_HOTKEYS, VERSION};
-use crate::win::{audio, display, record, util};
+use crate::win::{audio as win_audio, display, record, util};
 use eframe::egui::{self, Color32, RichText};
 use hdrsnap_core::encoders::{self, Container};
 use hdrsnap_core::hotkey;
@@ -273,6 +273,7 @@ struct UiApp {
     monitors: Vec<MonitorRow>,
     /// Microphones as (endpoint ID, name).
     mics: Vec<(String, String)>,
+    mic_scan: Option<std::thread::JoinHandle<Vec<(String, String)>>>,
     /// Full hotkey editor open for this field (wizard / hotkeys page).
     hk_custom: [bool; 4],
     /// Windows gives Print Screen to the Snipping Tool.
@@ -357,7 +358,8 @@ impl UiApp {
             ffmpeg_version,
             monitors,
             // own thread: COM there is MTA, whatever the UI thread uses
-            mics: std::thread::spawn(audio::list_microphones).join().unwrap_or_default(),
+            mics: Vec::new(),
+            mic_scan: Some(std::thread::spawn(win_audio::list_microphones)),
             hk_custom: [false; 4],
             prtsc_snipping: util::print_screen_opens_snipping_tool(),
             last_change: None,
@@ -420,6 +422,13 @@ impl UiApp {
 
 impl eframe::App for UiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(scan) = &self.mic_scan {
+            if scan.is_finished() {
+                self.mics = self.mic_scan.take().unwrap().join().unwrap_or_default();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
         self.handle_hotkey_input(ctx);
         if self.wizard.is_some() {
             self.wizard_ui(ctx);
@@ -1017,36 +1026,6 @@ impl UiApp {
         );
     }
 
-    fn page_general(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Output");
-        self.folder_row(ui, "Screenshots folder", false);
-        self.folder_row(ui, "Recordings folder", true);
-        row(ui, "Screenshot file name", "Saved as <name>_YYYY-MM-DD_HH-MM-SS", |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.s.filename_prefix).desired_width(200.0));
-        });
-        row(ui, "Recording file name", "", |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.s.video_filename_prefix).desired_width(200.0));
-        });
-        section(ui, "Behaviour");
-        row(ui, "Copy screenshots to clipboard", "", |ui| {
-            toggle(ui, &mut self.s.copy_to_clipboard);
-        });
-        row(ui, "Show notifications", "", |ui| {
-            toggle(ui, &mut self.s.show_notification);
-        });
-        row(ui, "Start with Windows", "Starts HDRSnap in the tray when you sign in. Also in the tray menu. If you switch it off in Task Manager > Startup apps, this follows.", |ui| {
-            toggle(ui, &mut self.s.start_with_windows);
-        });
-        section(ui, "Setup");
-        row(ui, "Setup wizard", "Walk through hotkeys, folders and formats again.", |ui| {
-            if ui.button("Run setup wizard…").clicked() {
-                self.wizard = Some(0);
-                self.wizard_from_settings = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(TITLE_SETUP.into()));
-            }
-        });
-    }
-
     fn page_hotkeys(&mut self, ui: &mut egui::Ui) {
         section(ui, "Hotkeys");
         ui.label(RichText::new("Pick a preset, or click Record and press a key combination. Recording hotkeys start and stop.").weak());
@@ -1067,89 +1046,6 @@ impl UiApp {
             self.s.hotkey_region = d.hotkey_region;
             self.s.hotkey_record_fullscreen = d.hotkey_record_fullscreen;
             self.s.hotkey_record_region = d.hotkey_record_region;
-        }
-    }
-
-    fn page_screenshots(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Format");
-        self.image_format_rows(ui);
-        section(ui, "Capture");
-        row(ui, "Full screen captures", "", |ui| {
-            combo(
-                ui,
-                "fstarget",
-                &mut self.s.fullscreen_target,
-                &[("all_monitors".to_string(), "All monitors"), ("cursor_monitor".to_string(), "Monitor under the cursor")],
-            );
-        });
-        row(ui, "Include mouse cursor", "", |ui| {
-            toggle(ui, &mut self.s.include_cursor_screenshot);
-        });
-    }
-
-    fn page_recording(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Video");
-        self.video_rows(ui);
-        section(ui, "Capture");
-        row(ui, "Full screen recording", "Recordings cover one monitor.", |ui| {
-            combo(
-                ui,
-                "rectarget",
-                &mut self.s.record_target,
-                &[("cursor_monitor".to_string(), "Monitor under the cursor"), ("primary".to_string(), "Primary monitor")],
-            );
-        });
-        row(ui, "Record mouse cursor", "", |ui| {
-            toggle(ui, &mut self.s.record_cursor);
-        });
-        row(ui, "Show border around region", "Red frame outside the recorded area. It never appears in the video.", |ui| {
-            toggle(ui, &mut self.s.show_record_border);
-        });
-        self.audio_rows(ui);
-    }
-
-    fn audio_rows(&mut self, ui: &mut egui::Ui) {
-        section(ui, "Audio");
-        if Container::from_setting(&self.s.video_format) == Container::Gif {
-            ui.label(RichText::new("GIFs have no sound. Pick MP4 or WebM to record audio.").weak());
-            return;
-        }
-        row(ui, "Record system audio", "Everything the PC plays through the default output device.", |ui| {
-            toggle(ui, &mut self.s.record_system_audio);
-        });
-        row(ui, "Record microphone", "", |ui| {
-            toggle(ui, &mut self.s.record_microphone);
-        });
-        if self.s.record_microphone {
-            row(ui, "Microphone", "", |ui| {
-                let name = |id: &str| self.mics.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone());
-                let sel = if self.s.microphone_device.is_empty() {
-                    "Windows default".to_string()
-                } else {
-                    name(&self.s.microphone_device).unwrap_or_else(|| "(not connected) Windows default".into())
-                };
-                egui::ComboBox::from_id_salt("mic").width(320.0).selected_text(sel).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.s.microphone_device, String::new(), "Windows default");
-                    for (id, n) in &self.mics {
-                        ui.selectable_value(&mut self.s.microphone_device, id.clone(), n);
-                    }
-                });
-            });
-        }
-        if self.s.record_system_audio && self.s.record_microphone {
-            row(
-                ui,
-                "Audio tracks",
-                "Separate tracks keep system audio and microphone apart inside the video, so an editor can adjust each one. Most players only play the first track (system audio).",
-                |ui| {
-                    combo(
-                        ui,
-                        "audiotracks",
-                        &mut self.s.audio_tracks,
-                        &[("mixed".to_string(), "Mixed into one track"), ("separate".to_string(), "Separate tracks")],
-                    );
-                },
-            );
         }
     }
 
@@ -1188,7 +1084,7 @@ impl UiApp {
             });
         }
         section(ui, "Diagnostics");
-        row(ui, "Save raw HDR frame (.exr)", "Also saves the untouched HDR capture next to each screenshot.", |ui| {
+        row(ui, "Save raw HDR frame (.exr)", "Saves every captured HDR monitor in full, even for a small selection.", |ui| {
             toggle(ui, &mut self.s.save_raw_hdr_exr);
         });
         row(ui, "GPU self test", "Checks the recording tone mapper against the screenshot one.", |ui| {
@@ -1361,3 +1257,11 @@ impl UiApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(TITLE_SETTINGS.into()));
     }
 }
+
+mod audio;
+
+mod recording;
+
+mod screenshots;
+
+mod general;
