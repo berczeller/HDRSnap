@@ -21,45 +21,43 @@ pub(super) enum State {
 
 impl UiApp {
     pub(super) fn page_updates(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         px::heading(ui, "Updates");
-        px::row(
-            ui,
-            pal,
-            "Check automatically",
-            Some("Check GitHub a minute after startup and every six hours. You choose when to install."),
-            |ui| {
-                px::check(ui, pal, &mut self.s.check_updates);
-            },
-        );
         let busy = matches!(self.updates, State::Checking(_) | State::Downloading(_) | State::Ready(..) | State::Restarting);
-        px::row(ui, pal, "Current version", Some(&format!("HDRSnap {VERSION}")), |ui| {
-            if ui.add_enabled_ui(!busy, |ui| px::button(ui, pal, "Check now")).inner.clicked() {
+        px::row(ui, pal, "Version", Some(&format!("You're on version {VERSION}")), |ui| {
+            if ui.add_enabled_ui(!busy, |ui| px::button(ui, self.theme.buttons, "Check now")).inner.clicked() {
                 self.start_check();
             }
+            if matches!(self.updates, State::Checking(_)) {
+                ui.spinner();
+            }
         });
+        px::row(ui, pal, "New versions", None, |ui| {
+            let modes = [(true, "Check automatically"), (false, "Check manually")];
+            px::combo(ui, pal, "updates", &mut self.s.check_updates, &modes, 202.0)
+                .on_hover_text("Automatic checks run a minute after startup and every six hours. You choose when to install.");
+        });
+        let status = |text: &str| RichText::new(text).color(pal.weak);
         match &self.updates {
             State::Idle if self.s.check_updates => self.start_check(),
-            State::Idle => {}
+            State::Idle | State::Checking(_) => {}
             State::Failed(msg) => error_note(ui, pal, msg),
-            State::Checking(_) => {
-                ui.label("Checking GitHub for updates...");
-            }
             State::Current => {
-                ui.label("You're up to date.");
+                ui.label(status("You're up to date."));
             }
             State::Available(release) => {
                 let mut install = false;
-                px::row(
-                    ui,
-                    pal,
-                    &format!("HDRSnap {} is available", release.version),
-                    Some("Downloads the portable ZIP, verifies it and restarts HDRSnap when capture is idle."),
-                    |ui| {
-                        install = px::primary_button(ui, pal, "Install and restart").clicked();
-                    },
-                );
-                ui.hyperlink_to("Release notes", release.page());
+                px::card(ui, pal, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Version {} is available", release.version));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.hyperlink_to("Release notes", release.page());
+                            install = px::primary_button(ui, pal, "Install and restart")
+                                .on_hover_text("Verifies the portable ZIP and restarts HDRSnap when capture is idle.")
+                                .clicked();
+                        });
+                    });
+                });
                 if install {
                     let release = release.clone();
                     let dir = self.exe_dir.clone();
@@ -67,17 +65,17 @@ impl UiApp {
                 }
             }
             State::Downloading(_) => {
-                ui.label("Downloading and verifying the portable ZIP...");
+                ui.label(status("Downloading and verifying the portable ZIP..."));
             }
             State::Ready(..) => {
                 px::row(ui, pal, "Update verified", Some("Waiting for active captures and recordings to finish."), |ui| {
-                    if px::button(ui, pal, "Cancel").clicked() {
+                    if px::button(ui, self.theme.buttons, "Cancel").clicked() {
                         self.updates = State::Idle;
                     }
                 });
             }
             State::Restarting => {
-                ui.label("Restarting HDRSnap...");
+                ui.label(status("Restarting HDRSnap..."));
             }
         }
         if matches!(self.updates, State::Checking(_) | State::Downloading(_)) {

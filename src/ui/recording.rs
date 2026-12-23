@@ -53,7 +53,7 @@ impl Number {
 
 impl UiApp {
     pub(super) fn page_recording(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         px::heading(ui, "Recording");
         px::section(ui, pal, "Video");
         self.video_rows(ui);
@@ -87,7 +87,7 @@ impl UiApp {
     }
 
     pub(super) fn video_rows(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         if self.ffmpeg.is_none() {
             error_note(ui, pal, "ffmpeg.exe is missing. Extract it from the portable ZIP next to HDRSnap.exe to enable recording.");
         }
@@ -98,10 +98,10 @@ impl UiApp {
         let container = Container::from_setting(&self.s.video_format);
         if container == Container::Gif {
             px::row(ui, pal, "Quality", Some("Higher = more colors and smoother gradients, larger files."), |ui| {
-                px::slider(ui, pal, &mut self.s.gif_quality, 1..=100, 0, "");
+                px::slider(ui, self.theme.sliders, &mut self.s.gif_quality, 1..=100, 0, "");
             });
             px::row(ui, pal, "Frame rate", Some("GIFs above 30 fps get large quickly."), |ui| {
-                px::slider(ui, pal, &mut self.s.gif_fps, 1..=50, 0, "fps");
+                px::slider(ui, self.theme.sliders, &mut self.s.gif_fps, 1..=50, 0, "fps");
             });
             px::row(ui, pal, "Max width", Some("Wider recordings are scaled down. Use 0 for original size."), |ui| {
                 Number::Width.edit(ui, pal, &mut self.s.gif_max_width);
@@ -149,7 +149,7 @@ impl UiApp {
             }
         }
         px::row(ui, pal, "Quality", Some("Higher = better image, larger files."), |ui| {
-            px::slider(ui, pal, &mut self.s.video_quality, 1..=100, 0, "");
+            px::slider(ui, self.theme.sliders, &mut self.s.video_quality, 1..=100, 0, "");
         });
         px::row(ui, pal, "Frame rate", None, |ui| {
             Number::Fps.edit(ui, pal, &mut self.s.video_fps);
@@ -164,12 +164,13 @@ mod tests {
 
     #[test]
     fn edits_commit_only_complete_valid_numbers() {
-        for name in ["Viewfinder", "Cyanotype"] {
+        for name in PALETTES {
             for scale in [1.0, 1.25] {
                 let ctx = egui::Context::default();
                 px::install_fonts(&ctx);
-                let pal = Pal::new(palette_colors(name));
-                px::apply_style(&ctx, pal);
+                let theme = Theme::new(name);
+                theme.apply(&ctx);
+                let pal = theme.base;
                 let draw = |value: &mut u32, events, focus| {
                     let mut input = RawInput {
                         events,

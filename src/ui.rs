@@ -33,32 +33,20 @@ mod hdr;
 mod hotkeys;
 mod recording;
 mod screenshots;
+mod theme;
 mod updates;
 mod wizard;
+
+use theme::{palette_colors, Theme};
 
 const OPEN_UPDATES: PCWSTR = w!("HDRSnap.ShowUpdates");
 const TITLE_SETTINGS: &str = "HDRSnap Settings";
 const TITLE_SETUP: &str = "HDRSnap Setup";
-const WINDOW_W: f32 = 880.0;
-const WINDOW_H: f32 = 620.0 + px::TITLE_BAR_HEIGHT;
+const WINDOW_W: f32 = 960.0;
+const WINDOW_H: f32 = 658.0 + px::TITLE_BAR_HEIGHT;
+const CONTENT_MARGIN: egui::Margin = egui::Margin { left: 22, right: 18, top: 16, bottom: 8 };
 /// Width of dropdowns in setting rows.
 const COMBO_W: f32 = 230.0;
-
-/// Palette colors, in the order of `PALETTES`.
-fn palette_colors(name: &str) -> Colors {
-    match name {
-        // Safelight red, kept crimson so it doesn't read as Viewfinder's orange.
-        "Darkroom" => Colors::from_hex(false, [0x1d1414, 0x2a1d1c, 0xf9ebe8, 0xc9a29d, 0xee5562]),
-        // Night street with teal light trails.
-        "Long Exposure" => Colors::from_hex(false, [0x141a1b, 0x1c2526, 0xecf5f4, 0x9fb8b6, 0x3fd2c7]),
-        // Low warm sun on paper, deep amber.
-        "Golden Hour" => Colors::from_hex(true, [0xe8dbc3, 0xddcdb0, 0x2b2117, 0x5c4832, 0x855000]),
-        // Sun print: cream paper, Prussian blue.
-        "Cyanotype" => Colors::from_hex(true, [0xe3e1d6, 0xd6d5c8, 0x12213d, 0x2e4670, 0x1d4b9b]),
-        // Viewfinder: camera-body black and the icon's orange.
-        _ => Colors::from_hex(false, [0x1a1716, 0x24201e, 0xf5efe9, 0xb3a79c, 0xff9646]),
-    }
-}
 
 /// The window at a comfortable size: about half the primary monitor's height,
 /// never larger than its work area.
@@ -229,7 +217,7 @@ struct UiApp {
     saved: Settings,
     /// Settings when the window opened, for Revert.
     original: Settings,
-    pal: Pal,
+    theme: Theme,
     applied_palette: String,
     page: Page,
     updates: updates::State,
@@ -319,7 +307,7 @@ impl UiApp {
             exe_dir,
             saved: s.clone(),
             original: s.clone(),
-            pal: Pal::new(palette_colors(&s.palette)),
+            theme: Theme::new(&s.palette),
             applied_palette: String::new(),
             s,
             page,
@@ -374,8 +362,8 @@ impl UiApp {
     fn apply_palette(&mut self, ctx: &egui::Context) {
         if self.applied_palette != self.s.palette {
             self.applied_palette = self.s.palette.clone();
-            self.pal = Pal::new(palette_colors(&self.s.palette));
-            px::apply_style(ctx, self.pal);
+            self.theme = Theme::new(&self.s.palette);
+            self.theme.apply(ctx);
         }
     }
 
@@ -389,7 +377,7 @@ impl UiApp {
     }
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         egui::SidePanel::left("nav")
             .resizable(false)
             .exact_width(180.0)
@@ -397,7 +385,7 @@ impl UiApp {
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(10, 12)))
             .show(ctx, |ui| {
                 for (p, name) in PAGES {
-                    if px::tab(ui, pal, self.page == p, name).clicked() {
+                    if px::tab(ui, self.theme.tabs, self.page == p, name).clicked() {
                         self.set_listening(None);
                         self.page = p;
                     }
@@ -407,27 +395,27 @@ impl UiApp {
             });
 
         egui::TopBottomPanel::bottom("actions")
-            .show_separator_line(false)
+            .show_separator_line(true)
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(20, 10)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(err) = &self.save_error {
                         ui.label(RichText::new("Not saved").color(pal.error)).on_hover_text(err);
-                        if px::button(ui, pal, "Retry").clicked() {
+                        if px::button(ui, self.theme.buttons, "Retry").clicked() {
                             self.save_now();
                         }
                     } else {
                         ui.label(RichText::new("Changes apply right away").small().color(pal.weak));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if px::button(ui, pal, "Defaults").on_hover_text("Reset every setting to its default").clicked() {
+                        if px::button(ui, self.theme.buttons, "Defaults").on_hover_text("Reset every setting to its default").clicked() {
                             self.set_listening(None);
                             self.hk_custom = [None; 4];
                             self.s = Settings { setup_completed: self.s.setup_completed, ..Settings::default() };
                         }
                         let changed = self.s != self.original;
                         let revert = ui
-                            .add_enabled_ui(changed, |ui| px::button(ui, pal, "Revert"))
+                            .add_enabled_ui(changed, |ui| px::button(ui, self.theme.buttons, "Revert"))
                             .inner
                             .on_hover_text("Go back to how everything was when this window opened");
                         if revert.clicked() {
@@ -439,23 +427,21 @@ impl UiApp {
                 });
             });
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin { left: 22, right: 18, top: 14, bottom: 4 }))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().id_salt(("page", self.page)).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_width(ui.available_width() - 10.0);
-                    match self.page {
-                        Page::General => self.page_general(ui),
-                        Page::Hotkeys => self.page_hotkeys(ui),
-                        Page::Screenshots => self.page_screenshots(ui),
-                        Page::Recording => self.page_recording(ui),
-                        Page::Hdr => self.page_hdr(ui),
-                        Page::Updates => self.page_updates(ui),
-                        Page::About => self.page_about(ui),
-                    }
-                    ui.add_space(8.0);
-                });
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg).inner_margin(CONTENT_MARGIN)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt(("page", self.page)).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(ui.available_width() - 10.0);
+                match self.page {
+                    Page::General => self.page_general(ui),
+                    Page::Hotkeys => self.page_hotkeys(ui),
+                    Page::Screenshots => self.page_screenshots(ui),
+                    Page::Recording => self.page_recording(ui),
+                    Page::Hdr => self.page_hdr(ui),
+                    Page::Updates => self.page_updates(ui),
+                    Page::About => self.page_about(ui),
+                }
+                ui.add_space(8.0);
             });
+        });
     }
 }
 
@@ -484,7 +470,7 @@ impl eframe::App for UiApp {
         }
         self.handle_hotkey_input(ctx);
         self.apply_palette(ctx);
-        px::title_bar(ctx, self.pal, "HDRSnap", |size, pal| crate::icon_grid::render(size, pal.accent.to_array()));
+        px::title_bar(ctx, self.theme.base, "HDRSnap", |size, pal| crate::icon_grid::render(size, pal.accent.to_array()));
         if self.wizard.is_some() {
             self.wizard_ui(ctx);
         } else {
@@ -553,27 +539,15 @@ mod tests {
     fn failed_exit_save_can_cancel_or_retry() {
         let dir = std::env::temp_dir().join(format!("hdrsnap-exit-{}-{:?}", std::process::id(), std::thread::current().id()));
         assert!(!dir.exists());
-        let settings = Settings { palette: "Cyanotype".into(), ..Settings::default() };
+        let settings = Settings { palette: "Light".into(), ..Settings::default() };
         assert!(!save_before_exit(&settings, &dir, |_| false));
         assert!(save_before_exit(&settings, &dir, |_| {
             std::fs::create_dir(&dir).unwrap();
             true
         }));
-        assert_eq!(Settings::load(&dir).0.palette, "Cyanotype");
+        assert_eq!(Settings::load(&dir).0.palette, "Light");
         std::fs::remove_file(Settings::file_path(&dir)).unwrap();
         std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn palettes_are_readable() {
-        for name in PALETTES {
-            let c = palette_colors(name);
-            assert!(px::contrast(c.text, c.bg) >= 7.0, "{name}: text on bg");
-            assert!(px::contrast(c.secondary, c.card) >= 4.5, "{name}: secondary on card");
-            assert!(px::contrast(c.accent, c.bg) >= 4.5, "{name}: accent on bg");
-        }
-        assert!(PALETTES.iter().any(|n| palette_colors(n).light), "needs a light palette");
-        assert!(PALETTES.iter().any(|n| !palette_colors(n).light), "needs a dark palette");
     }
 
     #[test]

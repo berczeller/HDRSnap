@@ -2,7 +2,7 @@ use super::*;
 
 impl UiApp {
     pub(super) fn page_screenshots(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         px::heading(ui, "Screenshots");
         px::section(ui, pal, "Format");
         self.image_format_rows(ui);
@@ -17,18 +17,18 @@ impl UiApp {
     }
 
     pub(super) fn image_format_rows(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         px::row(ui, pal, "Image format", None, |ui| {
             let options = [("png".to_string(), "PNG (lossless)"), ("jpg".to_string(), "JPG (smaller files)")];
             px::combo(ui, pal, "imgfmt", &mut self.s.image_format, &options, COMBO_W);
         });
         if self.s.is_jpg() {
             px::row(ui, pal, "Quality", Some("Higher = sharper image, larger files. 90+ keeps text crisp."), |ui| {
-                px::slider(ui, pal, &mut self.s.jpg_quality, 1..=100, 0, "");
+                px::slider(ui, self.theme.sliders, &mut self.s.jpg_quality, 1..=100, 0, "");
             });
         } else {
             px::row(ui, pal, "Quality", Some("PNG is always lossless. Higher = smaller files, a little slower to save."), |ui| {
-                px::slider(ui, pal, &mut self.s.png_quality, 0..=100, 0, "");
+                px::slider(ui, self.theme.sliders, &mut self.s.png_quality, 0..=100, 0, "");
             });
         }
     }

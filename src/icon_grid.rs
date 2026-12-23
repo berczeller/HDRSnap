@@ -16,7 +16,7 @@ pub const GRID: [&str; 11] = [
     ".#####.....",
 ];
 
-/// Exe and tray icon color (the Viewfinder palette's accent).
+/// The executable and tray keep their orange icon across all palettes.
 pub const ORANGE: [u8; 4] = [0xff, 0x96, 0x46, 0xff];
 
 /// The icon in one color, `size` x `size` RGBA.

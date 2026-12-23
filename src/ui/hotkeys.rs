@@ -180,7 +180,7 @@ impl UiApp {
     }
 
     pub(super) fn page_hotkeys(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         px::heading(ui, "Hotkeys");
         ui.label(
             RichText::new("Pick a preset, or click Record and press a key combination. Recording hotkeys start and stop.")
@@ -190,7 +190,7 @@ impl UiApp {
         ui.add_space(6.0);
         self.hotkey_rows(ui);
         px::row(ui, pal, "Default hotkeys", Some("Ctrl+Alt+F12 and Ctrl+F12 for captures, plus Shift to record."), |ui| {
-            if px::button(ui, pal, "Restore").clicked() {
+            if px::button(ui, self.theme.buttons, "Restore").clicked() {
                 let d = Settings::default();
                 self.s.hotkey_fullscreen = d.hotkey_fullscreen;
                 self.s.hotkey_region = d.hotkey_region;
@@ -213,7 +213,7 @@ impl UiApp {
 
     /// "Preset" dropdown that sets all four shortcuts at once.
     fn hotkey_preset_row(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         let current: Vec<String> = HkField::ALL.iter().map(|f| f.get(&mut self.s).clone()).collect();
         let matched = HK_PRESETS.iter().position(|p| (0..4).all(|i| same_hotkey(p.keys[i], &current[i])));
         let mut pick = None;
@@ -242,7 +242,7 @@ impl UiApp {
     /// One hotkey: dropdown of common combinations, Record, and Custom… for the
     /// modifier and key editor.
     fn hotkey_row(&mut self, ui: &mut egui::Ui, field: HkField) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         let i = field.index();
         let cur = field.get(&mut self.s).clone();
         let listening = self.listening == Some(field);
@@ -265,8 +265,8 @@ impl UiApp {
                 ui.label(field.label());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let custom_text = if self.hk_custom[i].is_some() { "Done" } else { "Custom…" };
-                    toggle_custom = px::button(ui, pal, custom_text).clicked();
-                    toggle_listen = px::button(ui, pal, if listening { "Cancel" } else { "Record" }).clicked();
+                    toggle_custom = px::button(ui, self.theme.buttons, custom_text).clicked();
+                    toggle_listen = px::button(ui, self.theme.buttons, if listening { "Cancel" } else { "Record" }).clicked();
                     let sel = if cur.trim().is_empty() { "Off".to_string() } else { pretty(&cur) };
                     let combo = px::combo_with(ui, pal, ("hkchoice", i), &sel, 190.0, |ui| {
                         let choices = field.choices();
@@ -313,7 +313,7 @@ impl UiApp {
 
     /// Windows 11 can give the plain Print Screen key to the Snipping Tool.
     fn print_screen_warning(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         let uses_prtsc = HkField::ALL.iter().any(|f| hotkey::parse(f.get(&mut self.s)).is_some_and(|h| h.vk == 0x2C));
         if uses_prtsc && self.prtsc_snipping {
             px::card(ui, pal, |ui| {
@@ -326,7 +326,7 @@ impl UiApp {
                     .wrap(),
                 );
                 ui.add_space(4.0);
-                if px::button(ui, pal, "Open keyboard settings").clicked() {
+                if px::button(ui, self.theme.buttons, "Open keyboard settings").clicked() {
                     unsafe {
                         ShellExecuteW(
                             None,
@@ -344,7 +344,7 @@ impl UiApp {
 
     /// Modifier checkboxes and any key.
     fn hotkey_editor(&mut self, ui: &mut egui::Ui, field: HkField) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         let text = field.get(&mut self.s).clone();
         let parsed = hotkey::parse(&text);
         let [mut ctrl, mut alt, mut shift, mut win] = match parsed {

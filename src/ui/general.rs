@@ -2,7 +2,7 @@ use super::*;
 
 impl UiApp {
     pub(super) fn page_general(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         px::heading(ui, "General");
         px::section(ui, pal, "Look");
         px::card(ui, pal, |ui| {
@@ -28,7 +28,7 @@ impl UiApp {
         self.autostart_row(ui);
         px::section(ui, pal, "Setup");
         px::row(ui, pal, "Setup wizard", Some("Walk through hotkeys, folders and formats again."), |ui| {
-            if px::button(ui, pal, "Run setup wizard…").clicked() {
+            if px::button(ui, self.theme.buttons, "Run setup wizard…").clicked() {
                 self.set_listening(None);
                 self.wizard = Some(0);
                 self.wizard_from_settings = true;
@@ -38,7 +38,7 @@ impl UiApp {
     }
 
     pub(super) fn autostart_row(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         px::row(
             ui,
             pal,
@@ -51,22 +51,22 @@ impl UiApp {
     }
 
     pub(super) fn folder_row(&mut self, ui: &mut egui::Ui, label: &str, video: bool) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         let resolved = if video { self.s.video_output_dir(&self.exe_dir) } else { self.s.output_dir(&self.exe_dir) };
         let path = resolved.display().to_string();
         // Controls are added right to left.
         px::row(ui, pal, label, Some(&path), |ui| {
-            if px::button(ui, pal, "Reset").on_hover_text("Use the default folder").clicked() {
+            if px::button(ui, self.theme.buttons, "Reset").on_hover_text("Use the default folder").clicked() {
                 if video {
                     self.s.video_output_folder.clear();
                 } else {
                     self.s.output_folder.clear();
                 }
             }
-            if px::button(ui, pal, "Open").clicked() {
+            if px::button(ui, self.theme.buttons, "Open").clicked() {
                 open_path(&resolved);
             }
-            if px::button(ui, pal, "Browse…").clicked() {
+            if px::button(ui, self.theme.buttons, "Browse…").clicked() {
                 if let Some(p) = pick_folder(&resolved) {
                     let v = p.display().to_string();
                     if video {

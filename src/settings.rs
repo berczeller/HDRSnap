@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub const SETTINGS_VERSION: u32 = 2;
 
 /// Settings window palettes, by the name stored in settings.json. The first is the default.
-pub const PALETTES: [&str; 5] = ["Viewfinder", "Darkroom", "Long Exposure", "Golden Hour", "Cyanotype"];
+pub const PALETTES: [&str; 3] = ["Neutral", "Dark", "Light"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -213,8 +213,12 @@ impl Settings {
         self.tonemap_knee = if self.tonemap_knee.is_finite() { self.tonemap_knee.clamp(0.5, 0.98) } else { d.tonemap_knee };
         self.highlight_desaturation =
             if self.highlight_desaturation.is_finite() { self.highlight_desaturation.clamp(0.0, 1.0) } else { d.highlight_desaturation };
-        if !PALETTES.contains(&self.palette.as_str()) {
-            self.palette = d.palette.clone();
+        // Preserve the preferred brightness of older themes. Viewfinder was the default.
+        match self.palette.as_str() {
+            "Darkroom" | "Long Exposure" => self.palette = "Dark".into(),
+            "Golden Hour" | "Cyanotype" => self.palette = "Light".into(),
+            name if PALETTES.contains(&name) => {}
+            _ => self.palette = d.palette,
         }
         if self.filename_prefix.trim().is_empty() {
             self.filename_prefix = d.filename_prefix.clone();
@@ -337,11 +341,22 @@ mod tests {
     }
 
     #[test]
-    fn unknown_palette_falls_back_to_the_default() {
-        let s = Settings::from_json(r#"{"settings_version":2,"palette":"Neon"}"#).unwrap();
-        assert_eq!(s.palette, "Viewfinder");
-        let s = Settings::from_json(r#"{"settings_version":2,"palette":"Cyanotype"}"#).unwrap();
-        assert_eq!(s.palette, "Cyanotype");
+    fn palette_names_migrate_and_round_trip() {
+        assert_eq!(Settings::default().palette, "Neutral");
+        for (old, expected) in [
+            ("Viewfinder", "Neutral"),
+            ("Neon", "Neutral"),
+            ("Darkroom", "Dark"),
+            ("Long Exposure", "Dark"),
+            ("Golden Hour", "Light"),
+            ("Cyanotype", "Light"),
+        ] {
+            let json = serde_json::json!({"settings_version":2, "palette":old, "check_updates":false});
+            let settings = Settings::from_json(&json.to_string()).unwrap();
+            assert_eq!(settings.palette, expected);
+            assert!(!settings.check_updates);
+            assert_eq!(Settings::from_json(&serde_json::to_string(&settings).unwrap()).unwrap(), settings);
+        }
     }
 
     #[test]

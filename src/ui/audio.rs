@@ -2,7 +2,7 @@ use super::*;
 
 impl UiApp {
     pub(super) fn audio_rows(&mut self, ui: &mut egui::Ui) {
-        let pal = self.pal;
+        let pal = self.theme.base;
         px::section(ui, pal, "Audio");
         let gif = Container::from_setting(&self.s.video_format) == Container::Gif;
         if gif {

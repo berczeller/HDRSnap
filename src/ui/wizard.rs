@@ -11,7 +11,7 @@ impl UiApp {
             GoTo(usize),
         }
         let mut action = None;
-        let pal = self.pal;
+        let pal = self.theme.base;
         let step = self.wizard.unwrap_or(0).min(STEPS.len() - 1);
 
         egui::SidePanel::left("wiz_steps")
@@ -21,7 +21,7 @@ impl UiApp {
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(10, 12)))
             .show(ctx, |ui| {
                 for (i, name) in STEPS.iter().enumerate() {
-                    if px::tab(ui, pal, i == step, &format!("{}  {name}", i + 1)).clicked() {
+                    if px::tab(ui, self.theme.tabs, i == step, &format!("{}  {name}", i + 1)).clicked() {
                         action = Some(Action::GoTo(i));
                     }
                     ui.add_space(2.0);
@@ -30,15 +30,15 @@ impl UiApp {
             });
 
         egui::TopBottomPanel::bottom("wiz_actions")
-            .show_separator_line(false)
+            .show_separator_line(true)
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(20, 10)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if self.wizard_from_settings {
-                        if px::button(ui, pal, "Cancel").clicked() {
+                        if px::button(ui, self.theme.buttons, "Cancel").clicked() {
                             action = Some(Action::Cancel);
                         }
-                    } else if px::button(ui, pal, "Skip setup").on_hover_text("Keep the current settings").clicked() {
+                    } else if px::button(ui, self.theme.buttons, "Skip setup").on_hover_text("Keep the current settings").clicked() {
                         action = Some(Action::Skip);
                     }
                     if let Some(err) = &self.save_error {
@@ -49,7 +49,7 @@ impl UiApp {
                         if px::primary_button(ui, pal, if last { "Finish" } else { "Next" }).clicked() {
                             action = Some(if last { Action::Finish } else { Action::GoTo(step + 1) });
                         }
-                        if step > 0 && px::button(ui, pal, "Back").clicked() {
+                        if step > 0 && px::button(ui, self.theme.buttons, "Back").clicked() {
                             action = Some(Action::GoTo(step - 1));
                         }
                     });
@@ -57,7 +57,7 @@ impl UiApp {
             });
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin { left: 22, right: 18, top: 14, bottom: 4 }))
+            .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(CONTENT_MARGIN))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().id_salt(("step", step)).auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_width(ui.available_width() - 10.0);
