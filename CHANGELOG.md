@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.5.0] - 2026-12-23
+
+### Added
+- Settings now has five color palettes and an Updates page.
+- HDRSnap checks GitHub for updates automatically. You choose when to install and restart.
+
+### Changed
+- HDRSnap is now portable only. Settings, logs and new captures stay beside the app by default.
+- The setup wizard and Settings use a new layout and camera icon.
+
+### Fixed
+- You can retry a failed settings save without losing your edits.
+- Windows file properties now show the correct HDRSnap version.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
