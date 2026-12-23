@@ -5,10 +5,8 @@ use std::path::{Path, PathBuf};
 
 pub const SETTINGS_VERSION: u32 = 2;
 
-/// Default (screenshots, recordings) folders used instead of
-/// `<data dir>\Screenshots` / `Recordings` when set (installed copy:
-/// Pictures\HDRSnap and Videos\HDRSnap).
-pub static DEFAULT_DIRS: std::sync::OnceLock<(PathBuf, PathBuf)> = std::sync::OnceLock::new();
+/// Settings window palettes, by the name stored in settings.json. The first is the default.
+pub const PALETTES: [&str; 5] = ["Viewfinder", "Darkroom", "Long Exposure", "Golden Hour", "Cyanotype"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,7 +25,11 @@ pub struct Settings {
     pub video_filename_prefix: String,
     pub copy_to_clipboard: bool,
     pub show_notification: bool,
+    /// Check GitHub automatically. Installation always requires a user action.
+    pub check_updates: bool,
     pub start_with_windows: bool,
+    /// Settings window palette, one of `PALETTES`.
+    pub palette: String,
 
     // --- Hotkeys --------------------------------------------------------
     pub hotkey_fullscreen: String,
@@ -103,7 +105,9 @@ impl Default for Settings {
             video_filename_prefix: "Recording".into(),
             copy_to_clipboard: true,
             show_notification: true,
+            check_updates: true,
             start_with_windows: false,
+            palette: PALETTES[0].into(),
             hotkey_fullscreen: "Ctrl+F12".into(),
             hotkey_region: "Ctrl+Alt+F12".into(),
             hotkey_record_fullscreen: "Ctrl+Shift+F12".into(),
@@ -209,6 +213,9 @@ impl Settings {
         self.tonemap_knee = if self.tonemap_knee.is_finite() { self.tonemap_knee.clamp(0.5, 0.98) } else { d.tonemap_knee };
         self.highlight_desaturation =
             if self.highlight_desaturation.is_finite() { self.highlight_desaturation.clamp(0.0, 1.0) } else { d.highlight_desaturation };
+        if !PALETTES.contains(&self.palette.as_str()) {
+            self.palette = d.palette.clone();
+        }
         if self.filename_prefix.trim().is_empty() {
             self.filename_prefix = d.filename_prefix.clone();
         }
@@ -221,9 +228,6 @@ impl Settings {
     fn resolve(exe_dir: &Path, s: &str, default: &str) -> PathBuf {
         let s = s.trim();
         if s.is_empty() {
-            if let Some((shots, videos)) = DEFAULT_DIRS.get() {
-                return if default == "Recordings" { videos.clone() } else { shots.clone() };
-            }
             return exe_dir.join(default);
         }
         let p = PathBuf::from(s);
@@ -306,6 +310,38 @@ mod tests {
         assert_eq!(s.output_folder, "D:\\Shots");
         assert!(!s.setup_completed); // wizard shows once after upgrading
         assert_eq!(s.settings_version, 2);
+    }
+
+    #[test]
+    fn older_settings_enable_checks_and_keep_custom_folders() {
+        let mut s = Settings::from_json(r#"{"settings_version":2,"output_folder":"Photos","video_output_folder":"Clips"}"#).unwrap();
+        let dir = std::env::temp_dir().join("portable");
+        assert!(s.check_updates);
+        assert_eq!(s.output_dir(&dir), dir.join("Photos"));
+        assert_eq!(s.video_output_dir(&dir), dir.join("Clips"));
+        s.check_updates = false;
+        let saved = serde_json::to_string(&s).unwrap();
+        assert_eq!(Settings::from_json(&saved).unwrap(), s);
+    }
+
+    #[test]
+    fn portable_defaults_follow_the_executable_and_absolute_paths_stay_fixed() {
+        let mut s = Settings::default();
+        let dir = std::env::temp_dir().join("portable");
+        assert_eq!(Settings::file_path(&dir), dir.join("settings.json"));
+        assert_eq!(s.output_dir(&dir), dir.join("Screenshots"));
+        assert_eq!(s.video_output_dir(&dir), dir.join("Recordings"));
+        let custom = std::env::temp_dir().join("Captures");
+        s.output_folder = custom.to_string_lossy().into_owned();
+        assert_eq!(s.output_dir(&dir), custom);
+    }
+
+    #[test]
+    fn unknown_palette_falls_back_to_the_default() {
+        let s = Settings::from_json(r#"{"settings_version":2,"palette":"Neon"}"#).unwrap();
+        assert_eq!(s.palette, "Viewfinder");
+        let s = Settings::from_json(r#"{"settings_version":2,"palette":"Cyanotype"}"#).unwrap();
+        assert_eq!(s.palette, "Cyanotype");
     }
 
     #[test]

@@ -3,6 +3,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rerun-if-changed=assets/app.rc");
         println!("cargo:rerun-if-changed=assets/app.ico");
+        println!("cargo:rerun-if-changed=assets/rec.ico");
         println!("cargo:rerun-if-changed=assets/app.manifest");
         embed_resource::compile_for("assets/app.rc", ["HDRSnap"], embed_resource::NONE).manifest_optional().unwrap();
     }

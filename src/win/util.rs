@@ -13,46 +13,10 @@ use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Shell::{FOLDERID_Pictures, FOLDERID_RoamingAppData, FOLDERID_Videos, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
-
-// ---------------------------------------------------------------------------
-// Portable vs installed
 
 /// Folder of HDRSnap.exe.
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// The installer drops this file next to the exe. Without it HDRSnap is
-/// portable and keeps everything in its own folder.
-pub const INSTALLED_MARKER: &str = "HDRSnap.installed";
-
-pub fn is_installed() -> bool {
-    exe_dir().join(INSTALLED_MARKER).is_file()
-}
-
-/// Where settings.json, logs and (by default) captures live.
-/// Portable: next to the exe. Installed: %APPDATA%\HDRSnap, with screenshots
-/// in Pictures\HDRSnap and recordings in Videos\HDRSnap.
-pub fn data_dir() -> PathBuf {
-    if !is_installed() {
-        return exe_dir();
-    }
-    let dir = known_folder(&FOLDERID_RoamingAppData).map(|p| p.join("HDRSnap")).unwrap_or_else(exe_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    if let (Some(pics), Some(vids)) = (known_folder(&FOLDERID_Pictures), known_folder(&FOLDERID_Videos)) {
-        let _ = hdrsnap_core::settings::DEFAULT_DIRS.set((pics.join("HDRSnap"), vids.join("HDRSnap")));
-    }
-    dir
-}
-
-fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
-    unsafe {
-        let p = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
-        let s = p.to_string().ok();
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-        s.map(PathBuf::from)
-    }
 }
 
 // ---------------------------------------------------------------------------

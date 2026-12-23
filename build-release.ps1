@@ -1,12 +1,10 @@
-# Build both release packages into dist\:
-#   HDRSnap-<version>-portable.zip   unzip anywhere, keeps everything in its folder
-#   HDRSnap-<version>-setup.exe      Windows installer (per user, no admin needed)
-#
-# Needs: Rust (MSVC), Inno Setup 6 (winget install JRSoftware.InnoSetup).
+# Build dist\HDRSnap-<version>-portable.zip with Rust (MSVC).
 # ffmpeg.exe is taken from vendor\ffmpeg\ (downloaded and checked on first run).
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $FfmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip"
 $FfmpegSha256 = "04861d3339c5ebe38b56c19a15cf2c0cc97f5de4fa8910e4d47e5e6404e4a2d4"
@@ -30,29 +28,35 @@ if (-not (Test-Path $ff)) {
 }
 
 # --- build + tests --------------------------------------------------------
-cargo test --lib
+cargo test --locked --all-targets
 if ($LASTEXITCODE) { throw "tests failed" }
-cargo build --release
+cargo build --release --locked
 if ($LASTEXITCODE) { throw "build failed" }
 
-# --- stage ----------------------------------------------------------------
-$stage = "dist\stage"
-if (Test-Path dist) { Remove-Item -Recurse -Force dist }
-New-Item -ItemType Directory $stage | Out-Null
-Copy-Item target\release\HDRSnap.exe, $ff, README.md, LICENSE, FFMPEG-LICENSE.txt $stage
-
-# --- portable zip (top-level folder inside the zip) -----------------------
-$portable = "dist\HDRSnap-$version"
-Copy-Item -Recurse $stage $portable
-Compress-Archive -Path $portable -DestinationPath "dist\HDRSnap-$version-portable.zip"
-Remove-Item -Recurse -Force $portable
-
-# --- installer ------------------------------------------------------------
-$iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
-    Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $iscc) { throw "Inno Setup 6 not found (winget install JRSoftware.InnoSetup)" }
-& $iscc /Q "/DAppVersion=$version" "/DStage=$PSScriptRoot\$stage" "/DOutDir=$PSScriptRoot\dist" installer\HDRSnap.iss
-if ($LASTEXITCODE) { throw "installer build failed" }
-
-Remove-Item -Recurse -Force $stage
-Get-ChildItem dist | ForEach-Object { "{0,-36} {1,8:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+# Package only app files. Never pick up settings or recordings from a local run.
+$files = @("target\release\HDRSnap.exe", $ff, "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "FFMPEG-LICENSE.txt")
+$dist = New-Item -ItemType Directory -Force -Path "$PSScriptRoot\dist"
+$name = "HDRSnap-$version"
+$output = Join-Path $dist.FullName "$name-portable.zip"
+$pending = Join-Path $dist.FullName "$name-$([guid]::NewGuid()).tmp"
+$archive = [IO.Compression.ZipFile]::Open($pending, [IO.Compression.ZipArchiveMode]::Create)
+try {
+    try {
+        foreach ($path in $files) {
+            $file = Get-Item -LiteralPath $path
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, "$name/$($file.Name)") | Out-Null
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    if (Test-Path -LiteralPath $output) {
+        $backup = Join-Path $PSScriptRoot "target\$name-previous-$([guid]::NewGuid()).zip"
+        [IO.File]::Replace($pending, $output, $backup)
+        Write-Host "Previous build saved to $backup"
+    } else {
+        [IO.File]::Move($pending, $output)
+    }
+} finally {
+    if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending }
+}
+Get-Item -LiteralPath $output | ForEach-Object { "{0,-36} {1,8:N1} MB" -f $_.Name, ($_.Length / 1MB) }

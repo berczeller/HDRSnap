@@ -1,7 +1,9 @@
 target/
 settings.json
 hdrsnap.log
+ffmpeg.log
 Screenshots/
+Recordings/
 dist/
 vendor/
 release/

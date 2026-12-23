@@ -9,6 +9,8 @@ macro_rules! log {
 pub(crate) use log;
 
 #[cfg(windows)]
+mod icon_grid;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod win;

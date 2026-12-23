@@ -28,6 +28,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAIN_CLASS: PCWSTR = w!("HDRSnapMessageWindow");
 
+pub const STOP_FOR_UPDATE: u32 = WM_APP + 7;
+const WM_UPDATE_FOUND: u32 = WM_APP + 8;
+static FOUND: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+const TIMER_UPDATE: usize = 4;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_READY: u32 = WM_APP + 4;
 type Ready = (Settings, PathBuf, bool, Result<Capture, String>);
@@ -83,6 +87,8 @@ struct App {
     recording: Option<Recording>,
     starting_record: bool,
     hotkeys_suspended: bool,
+    notified_version: Option<String>,
+    update_balloon: bool,
 }
 
 thread_local! {
@@ -109,16 +115,13 @@ pub fn run() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
     }
-    // From here on `exe_dir` is the data folder (settings, logs, default
-    // output folders): next to the exe for the portable zip, %APPDATA%\HDRSnap
-    // for the installed copy. ffmpeg is always looked up next to the exe.
-    let exe_dir = util::data_dir();
+    let exe_dir = util::exe_dir();
     let args: Vec<String> = std::env::args().collect();
     let has = |a: &str| args.iter().any(|x| x == a);
 
     // Settings window / setup wizard run as a separate short-lived process
     // so the tray app itself stays tiny.
-    if has("--settings") || has("--setup") {
+    if has("--settings") || has("--setup") || has("--page=updates") {
         crate::ui::run(&exe_dir, has("--setup"));
         return;
     }
@@ -138,6 +141,18 @@ pub fn run() {
         }
         return;
     }
+
+    let _activity = if has("--capture") || args.iter().any(|arg| arg.starts_with("--record=")) {
+        match std::env::current_exe().and_then(|path| super::install::capture_lock(&path)) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                log!("Cannot lock app for capture: {e}");
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     // `HDRSnap.exe --capture`: one full screen shot with current settings.
     if has("--capture") {
@@ -173,6 +188,9 @@ pub fn run() {
         std::mem::forget(mutex);
     }
 
+    if let Some(id) = args.iter().find_map(|s| s.strip_prefix("--updated-from=")) {
+        super::install::cleanup(&exe_dir, id);
+    }
     log!("---- HDRSnap {VERSION} starting from {}", exe_dir.display());
     let (mut settings, err) = Settings::load(&exe_dir);
     if let Some(e) = &err {
@@ -212,11 +230,14 @@ pub fn run() {
             recording: None,
             starting_record: false,
             hotkeys_suspended: false,
+            notified_version: None,
+            update_balloon: false,
         })
     });
 
     apply_autostart(false);
     ensure_tray_icon(hwnd);
+    set_update_timer(hwnd);
     register_hotkeys(true);
     if let Some(e) = err {
         balloon("Settings problem", &e);
@@ -283,9 +304,63 @@ unsafe fn load_icon(id: u16) -> HICON {
     }
 }
 
+fn set_update_timer(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_UPDATE);
+        if with_app(|a| a.settings.check_updates) {
+            SetTimer(Some(hwnd), TIMER_UPDATE, 60_000, None);
+        }
+    }
+}
+
+fn check_for_update(hwnd: HWND) {
+    if !with_app(|a| a.settings.check_updates) {
+        return;
+    }
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_UPDATE, 6 * 60 * 60 * 1000, None);
+    }
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || match super::update::check() {
+        Ok(Some(release)) => {
+            *FOUND.lock().unwrap() = Some(release.version);
+            unsafe {
+                let _ = PostMessageW(Some(HWND(raw as _)), WM_UPDATE_FOUND, WPARAM(0), LPARAM(0));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => log!("Automatic update check: {e}"),
+    });
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            STOP_FOR_UPDATE => {
+                let idle = with_app(|a| !a.in_overlay && !a.starting_record && a.recording.is_none() && !a.busy.load(Ordering::Acquire));
+                if !idle {
+                    return LRESULT(1);
+                }
+                if DestroyWindow(hwnd).is_ok() {
+                    LRESULT(2)
+                } else {
+                    LRESULT(0)
+                }
+            }
+            WM_UPDATE_FOUND => {
+                let Some(version) = FOUND.lock().unwrap().take() else { return LRESULT(0) };
+                if with_app(|a| a.settings.check_updates && a.notified_version.as_ref() != Some(&version)) {
+                    log!("HDRSnap {version} is available");
+                    if with_app(|a| a.settings.show_notification) {
+                        balloon("HDRSnap update available", &format!("Version {version} is ready. Open Settings > Updates to install."));
+                        with_app(|a| {
+                            a.notified_version = Some(version);
+                            a.update_balloon = true;
+                        });
+                    }
+                }
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 match wp.0 as i32 {
                     HK_FULL => screenshot(false),
@@ -310,7 +385,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     NIN_BALLOONUSERCLICK => {
-                        if let Some(p) = with_app(|a| a.last_file.clone()) {
+                        if with_app(|a| a.update_balloon) {
+                            launch_ui("--page=updates");
+                        } else if let Some(p) = with_app(|a| a.last_file.clone()) {
                             shell_open(&p);
                         }
                     }
@@ -326,6 +403,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_CAPTURE_DONE => {
                 let out = Box::from_raw(lp.0 as *mut Outcome);
                 finish_capture(*out);
+                with_app(|a| a.busy.store(false, Ordering::Release));
                 LRESULT(0)
             }
             WM_RECORD_DONE => {
@@ -345,6 +423,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         with_app(|a| a.hotkeys_suspended = false);
                         register_hotkeys(false);
                     }
+                    TIMER_UPDATE => check_for_update(hwnd),
                     TIMER_REC_TIP => update_record_tooltip(),
                     _ => {}
                 }
@@ -438,6 +517,7 @@ fn set_tray(tip: &str) {
 }
 
 fn balloon(title: &str, text: &str) {
+    with_app(|a| a.update_balloon = false);
     let mut nid = tray_data();
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
@@ -526,12 +606,16 @@ fn launch_ui(arg: &str) {
 }
 
 fn reload_settings() {
+    let checks = with_app(|a| a.settings.check_updates);
     let (err, switched_on) = with_app(|a| {
         let (s, err) = Settings::load(&a.exe_dir);
         let switched_on = s.start_with_windows && !a.settings.start_with_windows;
         a.settings = s;
         (err, switched_on)
     });
+    if checks != with_app(|a| a.settings.check_updates) {
+        set_update_timer(with_app(|a| a.hwnd));
+    }
     log!("settings reloaded");
     apply_autostart(switched_on);
     register_hotkeys(true);
@@ -738,8 +822,9 @@ fn select_and_save(s: Settings, exe_dir: PathBuf, region: bool, cap: Result<Capt
                 log!("save failed: {e}");
                 Outcome { path: None, error: Some(e), clipboard: None, summary: String::new() }
             });
-        busy.store(false, Ordering::SeqCst);
-        post_box_to(hwnd_raw, WM_CAPTURE_DONE, out);
+        if !post_box_to(hwnd_raw, WM_CAPTURE_DONE, out) {
+            busy.store(false, Ordering::Release);
+        }
     });
 }
 

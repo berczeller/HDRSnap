@@ -32,13 +32,9 @@ use ffmpeg::{wait_child, Sink};
 type Shared = Arc<Mutex<Status>>;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// ffmpeg.exe next to HDRSnap.exe (or in the data folder, for a portable copy
-/// these are the same).
-pub fn ffmpeg_path(data_dir: &Path) -> Option<PathBuf> {
-    [super::util::exe_dir(), data_dir.to_path_buf()]
-        .iter()
-        .flat_map(|d| [d.join("ffmpeg.exe"), d.join("ffmpeg").join("ffmpeg.exe"), d.join("ffmpeg").join("bin").join("ffmpeg.exe")])
-        .find(|p| p.is_file())
+/// Only use the encoder bundled with this portable copy.
+pub fn ffmpeg_path(dir: &Path) -> Option<PathBuf> {
+    [dir.join("ffmpeg.exe"), dir.join("ffmpeg/ffmpeg.exe"), dir.join("ffmpeg/bin/ffmpeg.exe")].into_iter().find(|p| p.is_file())
 }
 
 static PROBES: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);

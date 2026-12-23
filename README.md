@@ -22,18 +22,24 @@ Every capture tool I tried treated my HDR desktop as SDR, and my screenshots cam
 
 - Windows 10 or 11, x64.
 - A DirectX 11 GPU for Desktop Duplication. Without one, HDRSnap falls back to GDI capture, which can't handle HDR.
-- `ffmpeg.exe` for recording. Both release packages include it.
+- `ffmpeg.exe` for recording. The portable ZIP includes it.
 
 ## Install
 
-1. Download `HDRSnap-0.4.0-setup.exe` or `HDRSnap-0.4.0-portable.zip` from [Releases](https://github.com/berczeller/HDRSnap/releases).
-2. Run the installer, or extract the zip anywhere and run `HDRSnap.exe`.
+1. Download the portable ZIP from [Releases](https://github.com/berczeller/HDRSnap/releases).
+2. Extract the whole folder somewhere you can write to and run `HDRSnap.exe`.
 
-The installer sets it up for your user without an admin prompt (all users is an option), with Start menu entries and an uninstaller. Settings and logs go to `%APPDATA%\HDRSnap`, screenshots to `Pictures\HDRSnap` and recordings to `Videos\HDRSnap`. The portable version keeps settings and captures in its own folder. Outside those folders, HDRSnap only writes the optional start-with-Windows entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. `SHA256SUMS.txt` on the release page has the checksums.
+HDRSnap keeps settings, logs and the default `Screenshots` and `Recordings` folders beside the executable. You can choose other capture folders in Settings.
+
+If you used the installer, exit the old tray app and copy `%APPDATA%\HDRSnap\settings.json` into the portable folder before starting it. Existing captures stay where they are.
+
+## Updates
+
+HDRSnap checks GitHub one minute after startup and every six hours. In **Settings > Updates**, you can turn off automatic checks, check now or install a newer release. HDRSnap verifies the portable ZIP against `SHA256SUMS.txt` before replacing app files and restarting. Your settings and captures stay in place.
 
 ## Usage
 
-HDRSnap lives in the tray (orange viewfinder icon). The first launch opens a setup wizard for hotkeys, folders and formats. Double-click the tray icon or pick **Settings...** to change anything later.
+HDRSnap lives in the tray (orange camera icon). The first launch opens a setup wizard for hotkeys, folders and formats. Double-click the tray icon or pick **Settings...** to change anything later.
 
 | Action | Default hotkey |
 |---|---|
@@ -62,15 +68,17 @@ HDRSnap lives in the tray (orange viewfinder icon). The first launch opens a set
 
 **Author:** Tom Berczeller
 
+- Camera icon: "camera-film" from [Pixicons](https://www.pixicons.io/icons/camera-film) by POC studio (MIT).
+- [Jersey 15](https://github.com/scfried/soft-type-jersey) by The Soft Type Project Authors and [Departure Mono](https://github.com/rektdeckard/departure-mono) by Helena Zhang (SIL Open Font License 1.1).
+- [pixel-ui](https://github.com/berczeller/pixel-ui) for the settings window's look.
 - [FFmpeg](https://ffmpeg.org), Windows build by [gyan.dev](https://www.gyan.dev/ffmpeg/builds/), bundled as `ffmpeg.exe`.
 - [egui / eframe](https://github.com/emilk/egui) by Emil Ernerfeldt.
 - [windows-rs](https://github.com/microsoft/windows-rs) by Microsoft.
 - [png](https://github.com/image-rs/image-png) by the image-rs team, [jpeg-encoder](https://github.com/vstroebel/jpeg-encoder) by Volker Ströbel.
 - [serde](https://serde.rs) by David Tolnay and contributors.
-- [Inno Setup](https://jrsoftware.org/isinfo.php) by Jordan Russell and Martijn Laan, for the installer.
 
 ## License
 
 Released under the [MIT License](LICENSE), © 2026 Tom Berczeller.
 
-`ffmpeg.exe` is a separate program licensed under the GPL v3 and only run as an external process; see `FFMPEG-LICENSE.txt`. The Rust dependencies are MIT or Apache-2.0.
+`ffmpeg.exe` is a separate program licensed under the GPL v3 and only run as an external process; see `FFMPEG-LICENSE.txt`. The Rust dependencies are MIT or Apache-2.0. The icon and fonts keep their own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
