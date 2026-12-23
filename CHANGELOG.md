@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.5.1] - 2026-12-23
+
+### Changed
+- Choose Neutral, Dark or Light in Settings. Neutral is the default.
+- HDRSnap maps your previous palette to one of the three new themes.
+- About groups credits, licenses and diagnostics below the project link.
+- Updates shows your version and lets you choose automatic or manual checks. You still choose when to install.
+
+### Fixed
+- Text stays readable when you hover over or press buttons.
+
 ## [0.5.0] - 2026-12-23
 
 ### Added
