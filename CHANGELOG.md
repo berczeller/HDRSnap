@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.6.0] - 2026-12-26
+
+### Fixed
+- HDR recordings avoid an extra color conversion that could slow down ultrawide capture.
+- Video keeps its original timing when the encoder falls behind.
+- System audio and microphone capture run independently of the video encoder. Audio resumes after temporary queue stalls.
+- HDRSnap keeps the original streams if it detects an incomplete merge.
+
+### Changed
+- HDRSnap checks recording performance at the selected resolution and frame rate.
+- Recording warnings stay visible in the tray and appear again when you stop.
+- HDRSnap keeps separate logs for video encoding, audio encoding and final conversion.
+
 ## [0.5.1] - 2026-12-23
 
 ### Changed
