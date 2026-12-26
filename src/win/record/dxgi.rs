@@ -25,15 +25,13 @@ impl Dup {
     /// Wait up to `ms` for a new desktop frame. Returns the texture if one
     /// arrived (call `release` after copying). While duplication is lost
     /// (UAC prompt, lock screen, mode switch) it keeps retrying and returns
-    /// None, so the recording simply repeats the last image.
+    /// None. Timestamps hold the last image until capture resumes.
     fn acquire(&mut self, ms: u32) -> windows::core::Result<Option<ID3D11Texture2D>> {
         unsafe {
             if self.dup.is_none() {
                 match duplicate_output(&self.output, &self.dev, self.hdr).map(|(d, _)| d) {
                     Ok(d) => {
-                        log!("desktop duplication restored");
                         self.dup = Some(d);
-                        self.lost_since = None;
                     }
                     Err(e) => {
                         let since = *self.lost_since.get_or_insert_with(Instant::now);
@@ -51,7 +49,12 @@ impl Dup {
             match dup.AcquireNextFrame(ms, &mut info, &mut res) {
                 // (A mouse-only update still carries the full desktop image.)
                 Ok(()) => match res {
-                    Some(r) => Ok(Some(r.cast()?)),
+                    Some(r) => {
+                        if self.lost_since.take().is_some() {
+                            log!("desktop duplication restored");
+                        }
+                        Ok(Some(r.cast()?))
+                    }
                     None => {
                         let _ = dup.ReleaseFrame();
                         Ok(None)
@@ -61,7 +64,7 @@ impl Dup {
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_INVALID_CALL => {
                     log!("desktop duplication lost ({e}), retrying");
                     self.dup = None; // release before re-creating
-                    self.lost_since = Some(Instant::now());
+                    self.lost_since.get_or_insert_with(Instant::now);
                     Ok(None)
                 }
                 Err(e) => Err(e),
@@ -127,7 +130,7 @@ pub(super) fn record_gpu(
     path: &Path,
     log_path: &Path,
     stop: &AtomicBool,
-    audio: &mut [AudioStream],
+    audio: &mut AudioSession,
     status: &Shared,
 ) -> Recorded {
     let s = &cfg.settings;
@@ -174,7 +177,6 @@ pub(super) fn record_gpu(
     dup.release();
     drop(first);
 
-    let audio_inputs: Vec<AudioInput> = audio.iter().map(|a| a.input.clone()).collect();
     let job = EncodeJob {
         ffmpeg_input_pix_fmt: if mode == OutMode::Nv12 { "nv12" } else { "rgba" },
         width: w,
@@ -184,10 +186,8 @@ pub(super) fn record_gpu(
         quality: s.video_quality,
         container,
         output: &path.to_string_lossy(),
-        audio: &audio_inputs,
-        audio_tracks: AudioTracks::from_setting(&s.audio_tracks),
     };
-    let mut sink = Sink::spawn(&cfg.ffmpeg, &encoders::live_args(&job), log_path)?;
+    let mut sink = Sink::spawn(&cfg.ffmpeg, &encoders::live_args(&job), log_path, &job, status)?;
     log!(
         "recording {}x{} @{fps} from {} ({}), {} -> {}",
         w,
@@ -210,11 +210,8 @@ pub(super) fn record_gpu(
     let auto_tm = s.tonemap_mode != "clip";
     let samples = w.div_ceil(4) * h.div_ceil(4);
 
-    let start = Instant::now();
-    status.lock().unwrap().begin(start);
-    for a in audio.iter() {
-        a.begin(start);
-    }
+    let start = audio.start(cfg, status);
+    let mut health = CaptureHealth::default();
     let mut pending = std::collections::VecDeque::with_capacity(gpu::READBACK_LATENCY as usize + 1);
     let mut next = 0;
     let mut last_cursor: isize = 0;
@@ -245,7 +242,7 @@ pub(super) fn record_gpu(
                         // HDR came back (or this is the new normal, e.g. HDR
                         // was switched off): convert from the new format.
                         log!("capture format changed {} -> {}, rebuilding the converter", desc.Format.0, d.Format.0);
-                        if let Err(e) = drain(&mut conv, &mut pending, &mut sink, fps) {
+                        if let Err(e) = drain(&mut conv, &mut pending, &mut sink) {
                             dup.release();
                             error = Some(e);
                             break;
@@ -281,6 +278,15 @@ pub(super) fn record_gpu(
                 format_mismatch = None;
                 unsafe { ctx.CopyResource(conv.source(), &t) };
                 dup.release();
+            }
+            Ok(None) if skip_lost_frame(dup.lost_since, status) => {
+                sink.recycle(buf);
+                audio.check(status);
+                if dup.lost_since.is_some_and(|since| since.elapsed() > Duration::from_secs(120)) {
+                    error = Some("Desktop capture did not recover".into());
+                    break;
+                }
+                continue;
             }
             Ok(None) => {}
             Err(e) => {
@@ -321,6 +327,7 @@ pub(super) fn record_gpu(
             params.d[1] = 0.0;
         }
 
+        health.check(start.elapsed(), sink.stats.unique, fps, audio, status);
         let processing = Instant::now();
         match conv.process(&params, is_hdr && auto_tm, &mut buf) {
             Ok(hist) => {
@@ -330,7 +337,7 @@ pub(super) fn record_gpu(
                     peak.update(&hh, samples, 1.0 / fps as f32);
                 }
                 if conv.has_output() {
-                    sink.submit(buf, pending.pop_front().unwrap(), fps);
+                    sink.submit(buf, pending.pop_front().unwrap());
                 } else {
                     sink.recycle(buf);
                 }
@@ -342,24 +349,24 @@ pub(super) fn record_gpu(
         }
     }
 
-    if let Err(e) = drain(&mut conv, &mut pending, &mut sink, fps) {
+    if let Err(e) = drain(&mut conv, &mut pending, &mut sink) {
         error = Some(e);
     }
     if sink.failed() {
         error = Some("Video encoder stopped responding".into());
     }
     log!("GPU readback: {:?}", conv.readback);
-    let stats = finish_with_audio(sink, audio, status, start)?;
+    let stats = finish_with_audio(sink, audio, status, start, fps)?;
     Ok((stats, is_hdr, "DXGI", error))
 }
 
-fn drain(conv: &mut Converter, pending: &mut std::collections::VecDeque<u64>, sink: &mut Sink, fps: u32) -> Result<(), String> {
+fn drain(conv: &mut Converter, pending: &mut std::collections::VecDeque<u64>, sink: &mut Sink) -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
     let rest = conv.drain().map_err(|e| format!("GPU readback: {e}"))?;
     for (frame, tick) in rest.into_iter().zip(pending.drain(..)) {
-        sink.submit(frame, tick, fps);
+        sink.submit(frame, tick);
     }
     Ok(())
 }
@@ -369,3 +376,24 @@ thread_local! {
 }
 
 // ---------------------------------------------------------------------------
+
+fn skip_lost_frame(lost_since: Option<Instant>, status: &Shared) -> bool {
+    let Some(start) = lost_since else { return false };
+    if start.elapsed() >= Duration::from_secs(2) {
+        status.lock().unwrap().warn_video("Desktop capture interrupted. The last frame is held until capture resumes.".into());
+    }
+    true
+}
+
+#[test]
+fn loss_holds_video_and_warns_once_but_static_desktops_continue() {
+    let status = Shared::default();
+    assert!(!skip_lost_frame(None, &status));
+    assert!(skip_lost_frame(Some(Instant::now()), &status));
+    assert!(status.lock().unwrap().warnings.is_empty());
+    let lost = Some(Instant::now() - Duration::from_secs(3));
+    assert!(skip_lost_frame(lost, &status));
+    assert!(skip_lost_frame(lost, &status));
+    assert!(!skip_lost_frame(None, &status));
+    assert_eq!(status.lock().unwrap().warnings.len(), 1);
+}

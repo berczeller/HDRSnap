@@ -1,8 +1,10 @@
 mod buffer_pool;
 mod metrics;
 mod state;
+mod stream;
 mod timeline;
 pub use buffer_pool::*;
 pub use metrics::*;
 pub use state::*;
+pub use stream::*;
 pub use timeline::*;

@@ -7,11 +7,10 @@ use super::capture::{duplicate_output, GdiSession};
 use super::cursor;
 use super::display::{self, Monitor};
 use super::gpu::{self, Converter, OutMode, Params, HIST_BINS, HIST_MAX_LOG2};
-use hdrsnap_core::encoders::{self, AudioInput, AudioTracks, Container, EncodeJob};
+use hdrsnap_core::encoders::{self, AudioTracks, Container, EncodeJob};
 use hdrsnap_core::settings::Settings;
 use hdrsnap_core::tonemap::{Rolloff, MIN_HDR_FRACTION};
 use std::collections::HashMap;
-use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,6 +26,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
 use hdrsnap_core::recording::{due, target, Metrics, Phase, Pool, Status, CAPACITY};
+mod audio_session;
+use audio_session::AudioSession;
 mod ffmpeg;
 use ffmpeg::{wait_child, Sink};
 type Shared = Arc<Mutex<Status>>;
@@ -115,21 +116,47 @@ fn start_audio(cfg: &RecordConfig, container: Container, status: &Shared) -> Vec
     v
 }
 
-/// Close ffmpeg's video input and the audio pipes together (ffmpeg only
-/// finishes the file once every input has ended).
-fn finish_with_audio(mut sink: Sink, audio: &mut [AudioStream], status: &Shared, start: Instant) -> Result<Metrics, String> {
+/// Count actual submitted images rather than nominal video ticks. The two
+/// frames in flight in DXGI are included in the startup tolerance.
+#[derive(Default)]
+struct CaptureHealth {
+    last: Duration,
+    submitted: u64,
+    warned: bool,
+}
+
+impl CaptureHealth {
+    fn check(&mut self, elapsed: Duration, submitted: u64, fps: u32, audio: &mut AudioSession, status: &Shared) {
+        let window = elapsed.saturating_sub(self.last);
+        if window < Duration::from_secs(2) {
+            return;
+        }
+        audio.check(status);
+        let images = submitted.saturating_sub(self.submitted);
+        let expected = window.as_secs_f64() * fps as f64;
+        if !self.warned && ((images + 2) as f64) < expected * 0.9 {
+            self.warned = true;
+            let rate = images as f64 / window.as_secs_f64();
+            let msg = format!("Capture fell to {rate:.1} of {fps} fps. Motion may look uneven.");
+            log!("{msg}");
+            status.lock().unwrap().warn_video(msg);
+        }
+        self.last = elapsed;
+        self.submitted = submitted;
+    }
+}
+
+fn finish_with_audio(mut sink: Sink, audio: &mut AudioSession, status: &Shared, start: Instant, fps: u32) -> Result<Metrics, String> {
     status.lock().unwrap().phase = Phase::Finalizing;
-    sink.stats.capture = start.elapsed();
-    for a in audio.iter() {
-        a.request_stop();
-    }
+    let elapsed = start.elapsed();
+    sink.stats.capture = elapsed;
+    audio.request_stop();
     let closing = Instant::now();
-    let r = sink.finish().map(|_| std::mem::take(&mut sink.stats));
-    for a in audio.iter_mut() {
-        a.finish();
-    }
+    let result = sink.finish_at(elapsed, fps);
+    audio.finish(status);
     log!("encoder shutdown: {:?}", closing.elapsed());
-    r
+    result?;
+    Ok(std::mem::take(&mut sink.stats))
 }
 
 pub struct RecordConfig {
@@ -221,6 +248,11 @@ fn resolve_encoder(cfg: &RecordConfig, container: Container, width: u32, height:
             return Ok(cpu.into());
         }
     }
+    let available = |id: &str| {
+        let fps = cfg.settings.video_fps.max(1);
+        let key = format!("{id}:{width}x{height}@{fps}");
+        probe(&cfg.ffmpeg, &key, encoders::probe_args_at(id, width, height, fps))
+    };
     if chosen != "auto" {
         let info = encoders::info(&chosen).ok_or(format!("unknown encoder '{chosen}'"))?;
         if width > info.max_width {
@@ -229,10 +261,13 @@ fn resolve_encoder(cfg: &RecordConfig, container: Container, width: u32, height:
                 info.label, info.max_width
             ));
         }
+        if !available(&chosen) {
+            return Err(format!("{} could not encode {width}x{height}. Try Auto in Settings > Recording.", info.label));
+        }
         return Ok(chosen);
     }
     for id in encoders::auto_candidates(container, width) {
-        if encoder_available(&cfg.ffmpeg, id) {
+        if available(id) {
             return Ok(id.into());
         }
     }
@@ -285,13 +320,14 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
 
     let final_path = cfg.output.clone();
     let temp = |ext: &str| final_path.with_extension(format!("{}.{}.part.{ext}", container.ext(), std::process::id()));
-    let encode_path = temp(if container == Container::Webm { "webm" } else { "mkv" });
-    if encode_path.exists() || temp(container.ext()).exists() || final_path.exists() {
+    let encode_path = temp("mkv");
+    let audio_path = temp("mka");
+    if encode_path.exists() || audio_path.exists() || temp(container.ext()).exists() || final_path.exists() {
         return Err("Recording path already exists".into());
     }
     let log_path = cfg.exe_dir.join("ffmpeg.log");
 
-    let mut audio = start_audio(cfg, container, status);
+    let mut audio = AudioSession::new(start_audio(cfg, container, status), audio_path.clone());
     let use_gdi = s.capture_method == "gdi" || mon.output.is_none();
     let outcome = if use_gdi {
         if mon.output.is_none() {
@@ -333,20 +369,28 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
                 Err(RecordError::Capture(e) | RecordError::Setup(e)) => e,
                 _ => "No video frames captured".into(),
             };
-            if encode_path.metadata().is_ok_and(|m| m.len() > 0) {
-                return Err(format!("{msg}. Check {}", encode_path.display()));
+            let saved = [&encode_path, &audio_path]
+                .into_iter()
+                .filter(|p| p.metadata().is_ok_and(|m| m.len() > 0))
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>();
+            if !saved.is_empty() {
+                return Err(format!("{msg}. Check {}", saved.join(" and ")));
             }
             let _ = std::fs::remove_file(&encode_path);
             return Err(msg);
         }
     };
-    let frames = stats.frames;
-    let seconds = frames as f64 / fps as f64;
-    stats.skipped = target(stats.capture, fps).saturating_sub(frames + 1);
-    let dropped = stats.repeated() + stats.skipped;
+    let frames = stats.unique + stats.repeated();
+    let seconds = stats.frames as f64 / fps as f64;
+    stats.skipped = target(stats.capture, fps).saturating_sub(stats.frames + 1);
+    let dropped = stats.missed() + stats.repeated() + stats.skipped;
+    if stats.capture >= Duration::from_secs(1) && dropped * 100 > stats.frames {
+        status.lock().unwrap().warn_video(format!("{dropped} frames missed. Try a lower frame rate."));
+    }
     let finish = Instant::now();
     let staging = temp(container.ext());
-    finalize(cfg, &encode_path, &staging, container, &encoder, fps, &log_path)?;
+    finalize(cfg, &encode_path, audio.file(), &staging, container, &encoder, fps)?;
 
     unsafe {
         use windows::Win32::System::{
@@ -359,7 +403,10 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
         }
     }
     let actual_fps = stats.unique as f64 / stats.capture.as_secs_f64().max(0.001);
-    log!("capture fps={actual_fps:.2} video={seconds:.3}s capture={:?} unique={} repeats={} skipped={} peak queue={} processing={:?} conversion={:?} total={:?} encoder={encoder} via {method} -> {}",stats.capture,stats.unique,stats.repeated(),stats.skipped,stats.peak,stats.processing,finish.elapsed(),total.elapsed(),final_path.display());
+    log!("capture fps={actual_fps:.2} video={seconds:.3}s capture={:?} unique={} repeats={} skipped={} peak queue={} processing={:?} conversion={:?} total={:?} encoder={encoder} via {method} -> {}",stats.capture,stats.unique,stats.repeated(),stats.skipped + stats.missed(),stats.peak,stats.processing,finish.elapsed(),total.elapsed(),final_path.display());
+    for msg in &status.lock().unwrap().warnings {
+        log!("recording warning: {msg}");
+    }
     Ok(RecordResult { path: final_path, frames, dropped, seconds, encoder, hdr, method, warning })
 }
 
@@ -369,60 +416,74 @@ mod gdi;
 use dxgi::record_gpu;
 use gdi::record_gdi;
 
+/// Merge only after both encoders have closed. Preserve the original streams
+/// on failure, including when publishing the finished file fails.
 fn finalize(
     cfg: &RecordConfig,
-    encode_path: &Path,
+    video: &Path,
+    audio: Option<&Path>,
     staging: &Path,
     container: Container,
     encoder: &str,
     fps: u32,
-    log_path: &Path,
 ) -> Result<(), String> {
-    let s = &cfg.settings;
-    let final_path = &cfg.output;
-    if container != Container::Webm {
-        let args = if container == Container::Gif {
-            encoders::gif_args(&encode_path.to_string_lossy(), &staging.to_string_lossy(), fps, s.gif_max_width, s.gif_quality)
+    let saved = match audio {
+        Some(a) => format!("{} and {}", video.display(), a.display()),
+        None => video.display().to_string(),
+    };
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    cmd.args(["-xerror", "-abort_on", "empty_output_stream"]);
+    if container == Container::Gif {
+        let s = &cfg.settings;
+        cmd.args(encoders::gif_args(&video.to_string_lossy(), &staging.to_string_lossy(), fps, s.gif_max_width, s.gif_quality));
+    } else {
+        cmd.args(["-hide_banner", "-loglevel", "level+warning", "-n", "-i"]).arg(video);
+        if let Some(a) = audio {
+            cmd.arg("-i").arg(a).args(["-map", "0:v:0", "-map", "1:a"]);
         } else {
-            let mut args = vec![
-                "-hide_banner",
-                "-loglevel",
-                "warning",
-                "-n",
-                "-i",
-                &encode_path.to_string_lossy(),
-                "-map",
-                "0",
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>();
-            if encoders::info(encoder).is_some_and(|e| e.codec == "hevc") {
-                args.extend(["-tag:v".into(), "hvc1".into()]);
-            }
-            args.push(staging.to_string_lossy().into_owned());
-            args
-        };
-        let mut child = Command::new(&cfg.ffmpeg)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(log_path).map(Stdio::from).unwrap_or(Stdio::null()))
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("{e}. Kept {}", encode_path.display()))?;
-        let result = wait_child(&mut child, Duration::from_secs(3600));
-        if !result.is_ok_and(|s| s.success()) {
-            return Err(format!("Conversion failed. Kept {}", encode_path.display()));
+            cmd.args(["-map", "0:v:0"]);
         }
+        cmd.args(["-c", "copy"]);
+        if container == Container::Mp4 {
+            cmd.args(["-movflags", "+faststart"]);
+            if encoders::info(encoder).is_some_and(|e| e.codec == "hevc") {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
+        }
+        cmd.arg(staging);
     }
-    std::fs::rename(staging, final_path).map_err(|e| format!("{e}. Kept {}", staging.display()))?;
-    if staging != encode_path {
-        let _ = std::fs::remove_file(encode_path);
+    let log_path = cfg.exe_dir.join("ffmpeg-finalize.log");
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log_path).map_err(|e| format!("{e}. Kept {saved}"))?)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("{e}. Kept {saved}"))?;
+    if !wait_child(&mut child, Duration::from_secs(3600)).is_ok_and(|s| s.success()) {
+        return Err(format!("Conversion failed. Kept {saved}. See {}", log_path.display()));
+    }
+    // A truncated Matroska file can produce a successful exit code even
+    // with -xerror. Preserve the source streams if FFmpeg reports damage.
+    use std::io::{BufRead, BufReader};
+    let log = std::fs::File::open(&log_path).map_err(|e| format!("{e}. Kept {saved}"))?;
+    let damaged = BufReader::new(log).split(b'\n').any(|line| {
+        let Ok(mut line) = line else { return true };
+        line.make_ascii_lowercase();
+        let text = String::from_utf8_lossy(&line);
+        ["[error]", "[fatal]", "[panic]", "ended prematurely", "corrupt", "truncated", "invalid"].iter().any(|m| text.contains(m))
+    });
+    if damaged || !staging.metadata().is_ok_and(|m| m.len() > 0) {
+        return Err(format!("Incomplete conversion. Kept {saved}. See {}", log_path.display()));
+    }
+    if cfg.output.exists() {
+        return Err(format!("Output already exists. Kept {saved}"));
+    }
+    std::fs::rename(staging, &cfg.output).map_err(|e| format!("{e}. Kept {saved}"))?;
+    for part in std::iter::once(video).chain(audio) {
+        if let Err(e) = std::fs::remove_file(part) {
+            log!("could not remove {}: {e}", part.display());
+        }
     }
     Ok(())
 }

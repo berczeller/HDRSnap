@@ -5,18 +5,26 @@
 
 use hdrsnap_core::audio::{downmix_to_stereo, Timeline};
 use hdrsnap_core::encoders::AudioInput;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use hdrsnap_core::recording::Status;
+use std::fs::File;
+use std::io::Write;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::core::{GUID, HSTRING};
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, HANDLE, PROPERTYKEY};
+use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Pipes::*;
+use windows::Win32::System::IO::CancelSynchronousIo;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -135,9 +143,55 @@ fn to_f32(data: &[u8], f: &Format, out: &mut Vec<f32>) {
     }
 }
 
-/// HANDLE wrapper that can move to the writer thread.
-struct PipeHandle(isize);
-unsafe impl Send for PipeHandle {}
+const FRAME_BYTES: u64 = 8; // Two f32 channels.
+const QUEUE_PACKETS: usize = 1024; // About ten seconds of 10 ms packets.
+
+/// Keep the capture clock moving even if the writer temporarily stops reading.
+/// Silence only needs a count, including a gap at the very end of recording.
+struct AudioQueue {
+    tx: SyncSender<(u64, Vec<u8>)>,
+    gap: u64,
+    lost: u64,
+    tail: Arc<AtomicU64>,
+}
+
+impl AudioQueue {
+    fn send(&mut self, pad: u64, data: Vec<u8>, src: &Source, status: &Mutex<Status>) -> Result<(), String> {
+        self.gap += pad;
+        if self.gap == 0 && data.is_empty() {
+            return Ok(());
+        }
+        match self.tx.try_send((self.gap, data)) {
+            Ok(()) => self.gap = 0,
+            Err(TrySendError::Full((_, data))) => {
+                if self.lost == 0 && !data.is_empty() {
+                    status.lock().unwrap().warnings.push(format!("{} lagged. Some audio may be silent.", src.title()));
+                }
+                let frames = data.len() as u64 / FRAME_BYTES;
+                self.gap += frames;
+                self.lost += frames;
+            }
+            Err(TrySendError::Disconnected(_)) => return Err("Audio pipe closed".into()),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AudioQueue {
+    fn drop(&mut self) {
+        // Publish before tx disconnects. No blocking final send into a full queue.
+        self.tail.store(self.gap, Ordering::Release);
+    }
+}
+
+type Capture = fn(
+    &Source,
+    &AtomicBool,
+    &Mutex<Option<Instant>>,
+    &mut AudioQueue,
+    &SyncSender<Result<u32, String>>,
+    &Mutex<Status>,
+) -> Result<(), String>;
 
 pub struct AudioStream {
     pub input: AudioInput,
@@ -146,12 +200,16 @@ pub struct AudioStream {
     connected: Arc<AtomicBool>,
     capture: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
-    pipe_name: String,
+    status: Arc<Mutex<Status>>,
 }
 
 impl AudioStream {
     /// Open the device and the pipe. Audio is discarded until `begin`.
-    pub fn start(source: Source, status: Arc<Mutex<hdrsnap_core::recording::Status>>) -> Result<Self, String> {
+    pub fn start(source: Source, status: Arc<Mutex<Status>>) -> Result<Self, String> {
+        Self::start_with(source, status, capture_thread)
+    }
+
+    fn start_with(source: Source, status: Arc<Mutex<Status>>, capture_fn: Capture) -> Result<Self, String> {
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let pipe_name = format!(r"\\.\pipe\hdrsnap-{}-{}-{}", std::process::id(), source.tag(), COUNTER.fetch_add(1, Ordering::Relaxed));
         let stop = Arc::new(AtomicBool::new(false));
@@ -174,32 +232,44 @@ impl AudioStream {
         if h.is_invalid() {
             return Err(format!("audio pipe: {}", windows::core::Error::from_thread()));
         }
-        let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(192);
+        let pipe = unsafe { File::from_raw_handle(h.0) };
+        let (tx, rx) = sync_channel(QUEUE_PACKETS);
+        let tail = Arc::new(AtomicU64::new(0));
+        let mut queue = AudioQueue { tx, gap: 0, lost: 0, tail: tail.clone() };
         let writer = {
-            let (h, c2) = (PipeHandle(h.0 as isize), connected.clone());
-            std::thread::spawn(move || pipe_writer(h, rx, c2))
+            let (c2, status, title, started) = (connected.clone(), status.clone(), source.title(), start_at.clone());
+            std::thread::spawn(move || {
+                if let Err(err) = pipe_writer(pipe, rx, &tail, &c2) {
+                    log!("{title} pipe: {err}");
+                    if started.lock().unwrap().is_some() {
+                        status.lock().unwrap().warnings.push(format!("{title} output failed. Audio may be incomplete."));
+                    }
+                }
+            })
         };
 
         let (ready_tx, ready_rx) = sync_channel::<Result<u32, String>>(1);
         let capture = {
             let (src, st, sa) = (source.clone(), stop.clone(), start_at.clone());
+            let status = status.clone();
             std::thread::spawn(move || {
-                if let Err(e) = capture_thread(&src, &st, &sa, tx, &ready_tx, &status) {
+                if let Err(e) = capture_fn(&src, &st, &sa, &mut queue, &ready_tx, &status) {
                     log!("{} capture: {e}", src.title());
-                    if ready_tx.try_send(Err(e)).is_err() && !st.load(Ordering::Relaxed) {
+                    if ready_tx.try_send(Err(e)).is_err() {
                         status.lock().unwrap().warnings.push(format!("{} stopped. Audio may be incomplete.", src.title()));
                     }
                 }
+                log!("{}: {} frames replaced with silence, pending gap {} frames", src.title(), queue.lost, queue.gap);
             })
         };
         let mut s = Self {
-            input: AudioInput { path: pipe_name.clone(), sample_rate: 0, title: source.title().into() },
+            input: AudioInput { path: pipe_name, sample_rate: 0, title: source.title().into() },
             stop,
             start_at,
             connected,
             capture: Some(capture),
             writer: Some(writer),
-            pipe_name,
+            status,
         };
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(rate)) => {
@@ -230,42 +300,33 @@ impl AudioStream {
     /// Wait for both threads. Call after ffmpeg exited or was told to finish.
     pub fn finish(&mut self) {
         self.request_stop();
-        if let Some(c) = self.capture.take() {
-            join_bounded(c);
-        }
-        if !self.connected.load(Ordering::SeqCst) {
-            // ffmpeg never opened the pipe (it failed early): connect ourselves
-            // so the writer's ConnectNamedPipe returns.
-            unsafe {
-                if let Ok(h) = CreateFileW(
-                    &HSTRING::from(self.pipe_name.as_str()),
-                    GENERIC_READ.0,
-                    FILE_SHARE_MODE(0),
-                    None,
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    None,
-                ) {
-                    let _ = CloseHandle(h);
+        for (worker, cancel_connect) in [(self.capture.take(), false), (self.writer.take(), !self.connected.load(Ordering::Acquire))] {
+            if let Some(worker) = worker {
+                if !join_bounded(worker, cancel_connect) {
+                    let warning = format!("{} did not finish cleanly. Audio may be incomplete.", self.input.title);
+                    log!("{warning}");
+                    self.status.lock().unwrap().warnings.push(warning);
                 }
             }
-        }
-        if let Some(w) = self.writer.take() {
-            join_bounded(w);
         }
     }
 }
 
-fn join_bounded(thread: JoinHandle<()>) {
+fn join_bounded(thread: JoinHandle<()>, cancel_connect: bool) -> bool {
     let start = Instant::now();
     while !thread.is_finished() {
-        if start.elapsed() > Duration::from_secs(2) {
-            log!("audio worker did not shut down in time");
-            return;
+        // Cancel an unopened pipe immediately. Give an active writer time to drain.
+        if cancel_connect || start.elapsed() > Duration::from_secs(1) {
+            unsafe {
+                let _ = CancelSynchronousIo(HANDLE(thread.as_raw_handle()));
+            }
+        }
+        if start.elapsed() >= Duration::from_secs(2) {
+            return false;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    let _ = thread.join();
+    thread.join().is_ok()
 }
 
 impl Drop for AudioStream {
@@ -274,45 +335,52 @@ impl Drop for AudioStream {
     }
 }
 
-fn pipe_writer(h: PipeHandle, rx: Receiver<(u64, Vec<u8>)>, connected: Arc<AtomicBool>) {
-    let h = HANDLE(h.0 as *mut _);
+fn pipe_writer(mut pipe: File, rx: Receiver<(u64, Vec<u8>)>, tail: &AtomicU64, connected: &AtomicBool) -> Result<(), String> {
+    let h = HANDLE(pipe.as_raw_handle());
     unsafe {
         match ConnectNamedPipe(h, None) {
             Ok(()) => {}
             Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
-            Err(e) => {
-                log!("audio pipe connect: {e}");
-                let _ = CloseHandle(h);
-                return;
-            }
+            Err(e) => return Err(format!("connect: {e}")),
         }
-        connected.store(true, Ordering::SeqCst);
-        let zeros = [0; 8192];
-        for (mut gap, buf) in rx {
-            while gap > 0 {
-                let n = gap.min(zeros.len() as u64);
-                if WriteFile(h, Some(&zeros[..n as usize]), None, None).is_err() {
-                    let _ = CloseHandle(h);
-                    return;
-                }
-                gap -= n;
-            }
-            if WriteFile(h, Some(&buf), None, None).is_err() {
-                break; // ffmpeg went away; drain nothing more
-            }
-        }
-        let _ = FlushFileBuffers(h);
-        let _ = CloseHandle(h); // ffmpeg sees end of stream
     }
+    connected.store(true, Ordering::Release);
+    drain_packets(&mut pipe, rx, tail).map_err(|e| format!("write: {e}"))?;
+    unsafe { FlushFileBuffers(h).map_err(|e| format!("flush: {e}")) }
+}
+
+fn drain_packets(out: &mut impl Write, rx: Receiver<(u64, Vec<u8>)>, tail: &AtomicU64) -> std::io::Result<()> {
+    let last = std::iter::once_with(|| (tail.load(Ordering::Acquire), Vec::new()));
+    for (mut gap, data) in rx.into_iter().chain(last) {
+        const SILENCE: [u8; 8192] = [0; 8192];
+        while gap > 0 {
+            let n = gap.min(SILENCE.len() as u64 / FRAME_BYTES);
+            out.write_all(&SILENCE[..(n * FRAME_BYTES) as usize])?;
+            gap -= n;
+        }
+        out.write_all(&data)?;
+    }
+    Ok(())
+}
+
+// Multiple packets can arrive together after a scheduling delay. Place the
+// entire batch once so each packet does not look like it ends at the same time.
+fn place_batch(timeline: &mut Timeline, elapsed: f64, mut bytes: Vec<u8>) -> (u64, Vec<u8>) {
+    if bytes.is_empty() {
+        return (timeline.idle(elapsed), bytes);
+    }
+    let (pad, skip) = timeline.place(bytes.len() as u64 / FRAME_BYTES, elapsed);
+    bytes.drain(..(skip * FRAME_BYTES) as usize);
+    (pad, bytes)
 }
 
 fn capture_thread(
     src: &Source,
     stop: &AtomicBool,
     start_at: &Mutex<Option<Instant>>,
-    tx: SyncSender<(u64, Vec<u8>)>,
-    ready: &std::sync::mpsc::SyncSender<Result<u32, String>>,
-    status: &Mutex<hdrsnap_core::recording::Status>,
+    queue: &mut AudioQueue,
+    ready: &SyncSender<Result<u32, String>>,
+    status: &Mutex<Status>,
 ) -> Result<(), String> {
     fn e(what: &'static str) -> impl Fn(windows::core::Error) -> String {
         move |err| format!("{what}: {err}")
@@ -344,6 +412,13 @@ fn capture_thread(
         init.map_err(e("initialize"))?;
         let cap: IAudioCaptureClient = client.GetService().map_err(e("capture service"))?;
         client.Start().map_err(e("start"))?;
+        struct StopClient<'a>(&'a IAudioClient);
+        impl Drop for StopClient<'_> {
+            fn drop(&mut self) {
+                let _ = unsafe { self.0.Stop() };
+            }
+        }
+        let _stop_client = StopClient(&client);
         log!("{}: {name} ({} Hz, {} ch)", src.title(), fmt.rate, fmt.channels);
         let _ = ready.try_send(Ok(fmt.rate));
 
@@ -351,41 +426,15 @@ fn capture_thread(
         let mut t0 = None;
         let mut samples = Vec::new();
         let mut stereo = Vec::new();
-        let mut gap = 0u64;
-        let mut lost = 0u64;
-        let mut warned = false;
-        let mut send = |pad: u64, b: Vec<u8>| -> Result<(), String> {
-            gap = gap.saturating_add(pad * 8);
-            if gap == 0 && b.is_empty() {
-                return Ok(());
-            }
-            let n = b.len() as u64;
-            match tx.try_send((gap, b)) {
-                Ok(()) => gap = 0,
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                    gap += n;
-                    lost += n;
-                    if !warned {
-                        status.lock().unwrap().warnings.push(format!("{} lagged. Some audio may be silent.", src.title()));
-                        warned = true;
-                    }
-                }
-                Err(_) => return Err("Audio pipe closed".into()),
-            }
-            if gap > fmt.rate as u64 * 8 * 5 {
-                return Err("Audio queue stalled".into());
-            }
-            Ok(())
-        };
-        let result = loop {
+        loop {
             if stop.load(Ordering::SeqCst) {
-                break Ok(());
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
             if t0.is_none() {
                 t0 = *start_at.lock().unwrap();
             }
-            let mut got = false;
+            let mut batch = Vec::new();
             loop {
                 match cap.GetNextPacketSize() {
                     Ok(0) => break,
@@ -398,8 +447,7 @@ fn capture_thread(
                 if let Err(err) = cap.GetBuffer(&mut data, &mut frames, &mut bflags, None, None) {
                     return Err(format!("capture: {err}"));
                 }
-                if let Some(t0) = t0 {
-                    got = true;
+                if t0.is_some() {
                     stereo.clear();
                     if bflags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                         stereo.resize(frames as usize * 2, 0.0);
@@ -408,33 +456,30 @@ fn capture_thread(
                         to_f32(bytes, &fmt, &mut samples);
                         downmix_to_stereo(&samples, fmt.channels, &mut stereo);
                     }
-                    let (pad, skip) = tl.place(frames as u64, t0.elapsed().as_secs_f64());
-
-                    let keep = &stereo[(skip as usize * 2).min(stereo.len())..];
-                    if !keep.is_empty() {
-                        let mut b = Vec::with_capacity(keep.len() * 4);
-                        for s in keep {
-                            b.extend_from_slice(&s.to_le_bytes());
-                        }
-                        send(pad, b)?;
-                    } else {
-                        send(pad, Vec::new())?;
+                }
+                // Release WASAPI's memory even if the pipe has disconnected.
+                cap.ReleaseBuffer(frames).map_err(e("release audio packet"))?;
+                if t0.is_some() {
+                    batch.reserve(stereo.len() * 4);
+                    for sample in &stereo {
+                        batch.extend_from_slice(&sample.to_le_bytes());
                     }
                 }
-                let _ = cap.ReleaseBuffer(frames);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
             }
-            if let (Some(t0), false) = (t0, got) {
-                send(tl.idle(t0.elapsed().as_secs_f64()), Vec::new())?;
+            if let Some(t0) = t0 {
+                let (pad, data) = place_batch(&mut tl, t0.elapsed().as_secs_f64(), batch);
+                queue.send(pad, data, src, status)?;
             }
-        };
-        if let Some(t0) = t0 {
+        }
+        if let Some(t0) = *start_at.lock().unwrap() {
             let elapsed = t0.elapsed().as_secs_f64();
             let drift = 1000.0 * (tl.written() as f64 / fmt.rate as f64 - elapsed);
             log!("{} audio clock offset before final padding: {drift:.2} ms", src.title());
-            send(tl.finish(elapsed), Vec::new())?;
+            queue.send(tl.finish(elapsed), Vec::new(), src, status)?;
         }
-        log!("{} audio: {} samples replaced with silence, pending gap {} bytes", src.title(), lost / 8, gap);
-        let _ = client.Stop();
-        result
+        Ok(())
     }
 }

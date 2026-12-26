@@ -1,6 +1,6 @@
 //! Video encoder catalogue and FFmpeg command lines.
 //!
-//! Frames are piped into ffmpeg.exe as raw video on stdin: NV12 from the GPU
+//! FFmpeg receives timestamped frames on stdin: NV12 from the GPU
 //! path (already tone mapped and converted to BT.709 limited range), or BGRA
 //! from the GDI fallback / GIF path.
 
@@ -250,43 +250,14 @@ pub struct EncodeJob<'a> {
     pub quality: u32,
     pub container: Container,
     pub output: &'a str,
-    pub audio: &'a [AudioInput],
-    pub audio_tracks: AudioTracks,
 }
 
 /// Arguments for the live encode (frames on stdin).
 pub fn live_args(job: &EncodeJob) -> Vec<String> {
-    let mut a: Vec<String> =
-        ["-hide_banner", "-loglevel", "warning", "-y", "-f", "rawvideo", "-pix_fmt"].iter().map(|s| s.to_string()).collect();
-    a.push(job.ffmpeg_input_pix_fmt.into());
-    a.extend(["-s".into(), format!("{}x{}", job.width, job.height)]);
-    a.extend(["-framerate".into(), job.fps.to_string()]);
-    a.extend(["-thread_queue_size".into(), "12".into(), "-i".into(), "-".into()]);
-    let audio = if job.container == Gif { &[][..] } else { job.audio };
-    for inp in audio {
-        a.extend(
-            // raw PCM needs no probing; without these ffmpeg 7.x waits ~5 s of
-            // real-time audio before it starts reading the video
-            [
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "f32le",
-                "-ar",
-                &inp.sample_rate.to_string(),
-                "-ch_layout",
-                "stereo",
-                "-thread_queue_size",
-                "512",
-                "-i",
-                &inp.path,
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
-    }
+    let mut a =
+        vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-n".into(), "-abort_on".into(), "empty_output_stream".into()];
+    a.extend(crate::recording::video_input_args());
+    a.extend(crate::recording::video_timing_args(job.fps));
 
     if job.container == Gif {
         // GIF: lossless intermediate first, palette pass when recording stops.
@@ -319,10 +290,14 @@ pub fn live_args(job: &EncodeJob) -> Vec<String> {
     if e.codec == "hevc" && job.container == Mp4 && !job.output.ends_with(".mkv") {
         a.extend(s(&["-tag:v", "hvc1"])); // plays in Windows/Apple players
     }
+    // Matroska does not preserve decode timestamps for reordered pictures.
+    // Keep DTS equal to PTS so MP4 retains the full duration across frame gaps.
+    if job.container == Mp4 && e.codec != "av1" {
+        a.extend(s(&["-bf", "0"]));
+    }
     // Keyframe every 2 s so seeking works well.
     a.extend(["-g".into(), (job.fps * 2).to_string()]);
     a.extend(s(&["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]));
-    a.extend(audio_args(audio, job.audio_tracks, job.container));
     if job.container == Mp4 && !job.output.ends_with(".mkv") {
         a.extend(s(&["-movflags", "+faststart"]));
     }
@@ -330,22 +305,48 @@ pub fn live_args(job: &EncodeJob) -> Vec<String> {
     a
 }
 
-/// Stream mapping + audio encoding. Inputs 1.. are the audio sources.
-fn audio_args(audio: &[AudioInput], tracks: AudioTracks, container: Container) -> Vec<String> {
+/// The audio process has its own inputs and file, so video backpressure
+/// cannot prevent it from draining either capture pipe.
+pub fn audio_args(audio: &[AudioInput], tracks: AudioTracks, container: Container) -> Vec<String> {
     let Some((codec, bitrate)) = audio_codec(container) else { return Vec::new() };
     if audio.is_empty() {
         return Vec::new();
     }
-    let mut a: Vec<String> = vec!["-map".into(), "0:v".into()];
+    let mut a =
+        vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-n".into(), "-abort_on".into(), "empty_output_stream".into()];
+    for inp in audio {
+        a.extend(
+            // raw PCM needs no probing; without these ffmpeg 7.x waits ~5 s of
+            // real-time audio before it starts reading the video
+            [
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-f",
+                "f32le",
+                "-ar",
+                &inp.sample_rate.to_string(),
+                "-ch_layout",
+                "stereo",
+                "-thread_queue_size",
+                "512",
+                "-i",
+                &inp.path,
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+    }
 
     let titles: Vec<String> = if tracks == AudioTracks::Mixed && audio.len() > 1 {
-        let ins: String = (1..=audio.len()).map(|i| format!("[{i}:a]")).collect();
+        let ins: String = (0..audio.len()).map(|i| format!("[{i}:a]")).collect();
         a.push("-filter_complex".into());
-        a.push(format!("{ins}amix=inputs={}:duration=longest:normalize=0,alimiter=limit=0.98:level=false[aout]", audio.len()));
+        a.push(format!("{ins}amix=inputs={}:duration=longest:normalize=0,alimiter=limit=0.98:level=false:latency=1[aout]", audio.len()));
         a.extend(["-map".into(), "[aout]".into()]);
         vec![audio.iter().map(|i| i.title.as_str()).collect::<Vec<_>>().join(" + ")]
     } else {
-        for i in 1..=audio.len() {
+        for i in 0..audio.len() {
             a.extend(["-map".into(), format!("{i}:a")]);
         }
         audio.iter().map(|i| i.title.clone()).collect()
@@ -354,9 +355,11 @@ fn audio_args(audio: &[AudioInput], tracks: AudioTracks, container: Container) -
     for (i, t) in titles.iter().enumerate() {
         a.push(format!("-metadata:s:a:{i}"));
         a.push(format!("title={t}"));
+        a.push(format!("-metadata:s:a:{i}"));
+        a.push(format!("handler_name={t}"));
     }
     // The first track plays by default; the others are still there for editors.
-    a.extend(["-disposition:a:0".into(), "default".into()]);
+    a.extend(["-disposition:a:0".into(), "default".into(), "-cluster_time_limit".into(), "1000".into(), "-f".into(), "matroska".into()]);
     a
 }
 
@@ -377,7 +380,7 @@ pub fn gif_args(input: &str, output: &str, fps: u32, max_width: u32, quality: u3
     let filter = format!(
         "fps={fps},{scale}split[a][b];[a]palettegen=max_colors={colors}:stats_mode=diff[p];[b][p]paletteuse=dither={dither}:diff_mode=rectangle"
     );
-    ["-hide_banner", "-loglevel", "warning", "-y", "-i", input, "-vf", &filter, "-loop", "0", output]
+    ["-hide_banner", "-loglevel", "level+warning", "-n", "-i", input, "-vf", &filter, "-loop", "0", output]
         .iter()
         .map(|s| s.to_string())
         .collect()
@@ -385,6 +388,10 @@ pub fn gif_args(input: &str, output: &str, fps: u32, max_width: u32, quality: u3
 
 /// Quick availability probe: encode one tiny frame.
 pub fn probe_args(encoder: &str) -> Vec<String> {
+    probe_args_at(encoder, 320, 240, 30)
+}
+
+pub fn probe_args_at(encoder: &str, width: u32, height: u32, fps: u32) -> Vec<String> {
     let fmt = if encoder.contains("qsv") || encoder.contains("nvenc") || encoder.contains("amf") { "nv12" } else { "yuv420p" };
     [
         "-hide_banner",
@@ -393,7 +400,7 @@ pub fn probe_args(encoder: &str) -> Vec<String> {
         "-f",
         "lavfi",
         "-i",
-        "color=black:s=320x240:r=30",
+        &format!("color=black:s={width}x{height}:r={fps},format={fmt}"),
         "-frames:v",
         "1",
         "-pix_fmt",
@@ -443,32 +450,16 @@ mod tests {
             quality: 70,
             container: Mp4,
             output: "out.mp4",
-            audio: &[],
-            audio_tracks: AudioTracks::Mixed,
         };
         let a = live_args(&job).join(" ");
+        assert!(probe_args_at(job.encoder, job.width, job.height, job.fps).join(" ").contains("s=5120x1440:r=60,format=nv12"));
         assert!(!a.contains("-map"));
-        assert!(a.contains("-pix_fmt nv12 -s 5120x1440 -framerate 60"));
+        assert!(a.contains("-i -"));
         assert!(a.contains("-c:v hevc_nvenc"));
         assert!(a.contains("-tag:v hvc1"));
         assert!(a.ends_with("out.mp4"));
         let g = gif_args("in.mkv", "o.gif", 15, 960, 80).join(" ");
         assert!(g.contains("palettegen=max_colors=211"));
-    }
-
-    fn audio_job(audio: &[AudioInput], tracks: AudioTracks, container: Container) -> Vec<String> {
-        live_args(&EncodeJob {
-            ffmpeg_input_pix_fmt: "nv12",
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            encoder: "libx264",
-            quality: 70,
-            container,
-            output: "out",
-            audio,
-            audio_tracks: tracks,
-        })
     }
 
     #[test]
@@ -477,24 +468,24 @@ mod tests {
             AudioInput { path: r"\\.\pipe\sys".into(), sample_rate: 48000, title: "System audio".into() },
             AudioInput { path: r"\\.\pipe\mic".into(), sample_rate: 44100, title: "Microphone".into() },
         ];
-        let m = audio_job(&ins, AudioTracks::Mixed, Mp4).join(" ");
+        let m = audio_args(&ins, AudioTracks::Mixed, Mp4).join(" ");
         assert!(m.contains(r"-ar 44100 -ch_layout stereo -thread_queue_size 512 -i \\.\pipe\mic"));
-        assert!(m.contains("[1:a][2:a]amix=inputs=2"));
-        assert!(m.contains("-map 0:v -filter_complex"));
+        assert!(m.contains("[0:a][1:a]amix=inputs=2"));
+        assert!(!m.contains("0:v"));
         assert!(m.contains("-map [aout] -c:a aac"));
         assert!(m.contains("title=System audio + Microphone"));
 
-        let s = audio_job(&ins, AudioTracks::Separate, Webm).join(" ");
+        let s = audio_args(&ins, AudioTracks::Separate, Webm).join(" ");
         assert!(!s.contains("amix"));
-        assert!(s.contains("-map 0:v -map 1:a -map 2:a -c:a libopus"));
+        assert!(s.contains("-map 0:a -map 1:a -c:a libopus"));
         assert!(s.contains("-metadata:s:a:1 title=Microphone"));
 
         // one source: no mixing needed even in Mixed mode
-        let one = audio_job(&ins[..1], AudioTracks::Mixed, Mp4).join(" ");
-        assert!(one.contains("-map 0:v -map 1:a -c:a aac"));
+        let one = audio_args(&ins[..1], AudioTracks::Mixed, Mp4).join(" ");
+        assert!(one.contains("-map 0:a -c:a aac"));
 
         // GIF never gets audio
-        let g = audio_job(&ins, AudioTracks::Mixed, Gif).join(" ");
+        let g = audio_args(&ins, AudioTracks::Mixed, Gif).join(" ");
         assert!(!g.contains("pipe"));
     }
 }

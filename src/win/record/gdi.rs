@@ -9,12 +9,11 @@ pub(super) fn record_gdi(
     path: &Path,
     log_path: &Path,
     stop: &AtomicBool,
-    audio: &mut [AudioStream],
+    audio: &mut AudioSession,
     status: &Shared,
 ) -> Recorded {
     let s = &cfg.settings;
     let (w, h) = ((region.right - region.left) as u32, (region.bottom - region.top) as u32);
-    let audio_inputs: Vec<AudioInput> = audio.iter().map(|a| a.input.clone()).collect();
     let job = EncodeJob {
         ffmpeg_input_pix_fmt: "bgra",
         width: w,
@@ -24,23 +23,19 @@ pub(super) fn record_gdi(
         quality: s.video_quality,
         container,
         output: &path.to_string_lossy(),
-        audio: &audio_inputs,
-        audio_tracks: AudioTracks::from_setting(&s.audio_tracks),
     };
     let session = GdiSession::new(region).map_err(|e| e.to_string())?;
-    let mut sink = Sink::spawn(&cfg.ffmpeg, &encoders::live_args(&job), log_path)?;
+    let mut sink = Sink::spawn(&cfg.ffmpeg, &encoders::live_args(&job), log_path, &job, status)?;
     log!("recording {}x{} @{fps} via GDI, {} -> {}", w, h, encoder, path.display());
-    let start = Instant::now();
-    status.lock().unwrap().begin(start);
-    for a in audio.iter() {
-        a.begin(start);
-    }
+    let start = audio.start(cfg, status);
+    let mut health = CaptureHealth::default();
     let mut next = 0;
     let mut error = None;
     let mut cur: Option<cursor::CursorImage> = None;
     while !stop.load(Ordering::SeqCst) && !sink.failed() {
         let Some(mut px) = sink.reserve(start, next, fps, stop) else { break };
         next = target(start.elapsed(), fps);
+        health.check(start.elapsed(), sink.stats.unique, fps, audio, status);
         let processing = Instant::now();
         if let Err(e) = session.grab(&mut px) {
             error = Some(format!("GDI: {e}"));
@@ -57,12 +52,12 @@ pub(super) fn record_gdi(
             }
         }
         sink.stats.processing += processing.elapsed();
-        sink.submit(px, next, fps);
+        sink.submit(px, next);
     }
     if sink.failed() {
         error = Some("Video encoder stopped responding".into());
     }
-    let stats = finish_with_audio(sink, audio, status, start)?;
+    let stats = finish_with_audio(sink, audio, status, start, fps)?;
     Ok((stats, false, "GDI", error))
 }
 

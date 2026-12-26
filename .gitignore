@@ -2,6 +2,8 @@ target/
 settings.json
 hdrsnap.log
 ffmpeg.log
+ffmpeg-audio.log
+ffmpeg-finalize.log
 Screenshots/
 Recordings/
 dist/

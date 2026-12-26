@@ -1037,10 +1037,35 @@ fn record_for(s: &Settings, exe_dir: &Path, dur: Duration) -> Result<String, Str
             let _ = tx.send(r);
         }),
     );
-    std::thread::sleep(dur);
-    rec.stop();
-    let r = rx.recv().map_err(|_| "recorder vanished".to_string())??;
-    Ok(format!("{} ({} frames, {} dropped, {:.1}s, hdr={})", r.path.display(), r.frames, r.dropped, r.seconds, r.hdr))
+    use hdrsnap_core::recording::Phase;
+    use std::sync::mpsc::RecvTimeoutError;
+    let startup = Instant::now();
+    let r = loop {
+        let phase = rec.status.lock().unwrap().phase;
+        let wait = match phase {
+            Phase::Starting if startup.elapsed() < Duration::from_secs(90) => Duration::from_millis(25),
+            Phase::Starting => {
+                rec.stop();
+                return Err("Recording startup timed out".into());
+            }
+            Phase::Capturing(t) => dur.saturating_sub(t.elapsed()),
+            Phase::Finalizing => Duration::ZERO,
+        };
+        if wait.is_zero() {
+            rec.stop();
+            break rx.recv().map_err(|_| "recorder vanished")??;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(result) => break result?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err("recorder vanished".into()),
+        }
+    };
+    let mut report = format!("{} ({} frames, {} dropped, {:.1}s, hdr={})", r.path.display(), r.frames, r.dropped, r.seconds, r.hdr);
+    for warning in r.warning.iter().chain(&rec.status.lock().unwrap().warnings) {
+        report.push_str(&format!("\nWarning: {warning}"));
+    }
+    Ok(report)
 }
 
 fn stop_recording() {
@@ -1055,20 +1080,24 @@ fn stop_recording() {
 fn update_record_tooltip() {
     use hdrsnap_core::recording::Phase;
     if let Some(status) = with_app(|a| a.recording.as_ref().map(|r| r.rec.status.clone())) {
-        let (phase, warnings) = {
+        let (phase, warnings, latest) = {
             let mut s = status.lock().unwrap();
-            (s.phase, std::mem::take(&mut s.warnings))
+            (s.phase, s.new_warnings(), s.warnings.last().cloned())
         };
-        match phase {
-            Phase::Starting => set_tray("Starting recording..."),
-            Phase::Finalizing => set_tray("Saving recording..."),
+        let mut tip = match phase {
+            Phase::Starting => "Starting recording...".into(),
+            Phase::Finalizing => "Saving recording...".into(),
             Phase::Capturing(t) => {
                 let s = t.elapsed().as_secs();
-                set_tray(&format!("Recording {}:{:02} - click to stop", s / 60, s % 60));
+                format!("Recording {}:{:02} - click to stop", s / 60, s % 60)
             }
+        };
+        if let Some(message) = latest {
+            tip.push_str(&format!("\nWarning: {message}"));
         }
+        set_tray(&tip);
         if !warnings.is_empty() {
-            balloon("Recording warning", &warnings.join("\n"));
+            balloon("Recording warning", &warnings);
         }
     }
 }
@@ -1096,10 +1125,7 @@ fn finish_recording(r: Result<RecordResult, String>) {
             } else if notify {
                 let name = res.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 log!("recording finished via {}", res.method);
-                let mut text = format!("{name}\n{:.0}s · {}{}", res.seconds, res.encoder, if res.hdr { " · HDR tone mapped" } else { "" });
-                if res.frames > 0 && res.dropped * 100 > res.frames {
-                    text += &format!("\n{} frames dropped: try a hardware encoder or lower frame rate", res.dropped);
-                }
+                let text = format!("{name}\n{:.0}s · {}{}", res.seconds, res.encoder, if res.hdr { " · HDR tone mapped" } else { "" });
                 balloon("Recording saved", &text);
             }
         }
