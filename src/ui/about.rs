@@ -21,7 +21,7 @@ impl UiApp {
         px::card(ui, pal, |ui| {
             let credit = |s: &str| RichText::new(s).small().color(pal.weak);
             ui.label("Released under the MIT License.");
-            let link = |s: &str| RichText::new(s).small().color(self.theme.accent_text);
+            let link = |s: &str| RichText::new(s).small().color(pal.accent);
             ui.scope(|ui| {
                 ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Small);
                 ui.horizontal_wrapped(|ui| {

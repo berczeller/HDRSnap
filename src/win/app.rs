@@ -79,12 +79,12 @@ struct App {
     exe_dir: PathBuf,
     settings: Settings,
     hwnd: HWND,
-    icon: HICON,
-    icon_rec: HICON,
+    tray_icon: HICON,
     busy: Arc<AtomicBool>,
     in_overlay: bool,
     last_file: Option<PathBuf>,
     recording: Option<Recording>,
+    indicator: Option<super::indicator::Indicator>,
     starting_record: bool,
     hotkeys_suspended: bool,
     notified_version: Option<String>,
@@ -222,12 +222,12 @@ pub fn run() {
             exe_dir,
             settings,
             hwnd,
-            icon: unsafe { load_icon(1) },
-            icon_rec: unsafe { load_icon(2) },
+            tray_icon: unsafe { load_icon(2) },
             busy: Arc::new(AtomicBool::new(false)),
             in_overlay: false,
             last_file: None,
             recording: None,
+            indicator: None,
             starting_record: false,
             hotkeys_suspended: false,
             notified_version: None,
@@ -477,7 +477,7 @@ fn tray_data() -> NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: a.hwnd,
         uID: TRAY_ID,
-        hIcon: if a.recording.is_some() { a.icon_rec } else { a.icon },
+        hIcon: a.tray_icon,
         ..Default::default()
     })
 }
@@ -610,6 +610,9 @@ fn reload_settings() {
     let (err, switched_on) = with_app(|a| {
         let (s, err) = Settings::load(&a.exe_dir);
         let switched_on = s.start_with_windows && !a.settings.start_with_windows;
+        if let Some(indicator) = &a.indicator {
+            indicator.update(&s);
+        }
         a.settings = s;
         (err, switched_on)
     });
@@ -988,8 +991,9 @@ fn toggle_record(region: bool) {
         a.hwnd.0 as isize
     });
     let cfg = RecordConfig { device_name: mon.device_name.clone(), region: rect, settings: s, exe_dir, ffmpeg, output };
-    let rec = record::start(
+    let (rec, indicator) = record::start(
         cfg,
+        mon.rect,
         Box::new(move |r| {
             post_box_to(hwnd_raw, WM_RECORD_DONE, r);
         }),
@@ -997,6 +1001,7 @@ fn toggle_record(region: bool) {
     let border = if show_border { Border::show(rect) } else { None };
     with_app(|a| {
         a.starting_record = false;
+        a.indicator = indicator;
         a.recording = Some(Recording { rec, _border: border });
     });
     set_tray("Starting recording...");
@@ -1031,8 +1036,9 @@ fn record_for(s: &Settings, exe_dir: &Path, dur: Duration) -> Result<String, Str
         output,
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let rec = record::start(
+    let (rec, indicator) = record::start(
         cfg,
+        mon.rect,
         Box::new(move |r| {
             let _ = tx.send(r);
         }),
@@ -1061,6 +1067,10 @@ fn record_for(s: &Settings, exe_dir: &Path, dur: Duration) -> Result<String, Str
             Err(RecvTimeoutError::Disconnected) => return Err("recorder vanished".into()),
         }
     };
+    if let Some(indicator) = indicator {
+        indicator.finish(true);
+        indicator.wait();
+    }
     let mut report = format!("{} ({} frames, {} dropped, {:.1}s, hdr={})", r.path.display(), r.frames, r.dropped, r.seconds, r.hdr);
     for warning in r.warning.iter().chain(&rec.status.lock().unwrap().warnings) {
         report.push_str(&format!("\nWarning: {warning}"));
@@ -1103,6 +1113,11 @@ fn update_record_tooltip() {
 }
 
 fn finish_recording(r: Result<RecordResult, String>) {
+    with_app(|a| {
+        if let Some(indicator) = &a.indicator {
+            indicator.finish(r.is_ok());
+        }
+    });
     let pending = with_app(|a| a.recording.as_ref().map(|r| r.rec.status.lock().unwrap().warnings.join("\n")).unwrap_or_default());
     let hwnd = with_app(|a| {
         a.recording = None; // drops the border

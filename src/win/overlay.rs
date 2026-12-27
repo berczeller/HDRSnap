@@ -16,19 +16,22 @@ const ACCENT: COLORREF = COLORREF(0x0047_A0FF); // BGR: orange (#FFA047)
 const MAG_SRC: i32 = 15; // magnifier source size (pixels)
 const MAG_ZOOM: i32 = 10;
 
-struct Dib {
-    dc: HDC,
+pub(super) struct Dib {
+    pub(super) dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
-    bits: *mut u8,
+    pub(super) bits: *mut u8,
 }
 
 impl Dib {
-    unsafe fn new(w: i32, h: i32) -> Option<Self> {
+    pub(super) unsafe fn new(w: i32, h: i32) -> Option<Self> {
         unsafe {
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
+            if dc.is_invalid() {
+                return None;
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -42,8 +45,16 @@ impl Dib {
                 ..Default::default()
             };
             let mut bits = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
             let old = SelectObject(dc, bmp.into());
+            if old.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+                return None;
+            }
             Some(Self { dc, bmp, old, bits: bits as *mut u8 })
         }
     }

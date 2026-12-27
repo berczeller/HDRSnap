@@ -16,11 +16,11 @@ impl UiApp {
                 "Roll-off start",
                 Some("Lower keeps more highlight detail but dims whites in HDR scenes. Desktop-only captures never change."),
                 |ui| {
-                    px::slider(ui, self.theme.sliders, &mut self.s.tonemap_knee, 0.5..=0.98, 2, "");
+                    px::slider(ui, pal, &mut self.s.tonemap_knee, 0.5..=0.98, 2, "");
                 },
             );
             px::row(ui, pal, "Highlight whitening", Some("How much the brightest highlights fade towards white."), |ui| {
-                px::slider(ui, self.theme.sliders, &mut self.s.highlight_desaturation, 0.0..=1.0, 2, "");
+                px::slider(ui, pal, &mut self.s.highlight_desaturation, 0.0..=1.0, 2, "");
             });
         });
 
@@ -32,7 +32,7 @@ impl UiApp {
                 format!("{}×{}", m.w, m.h)
             };
             px::row(ui, pal, &m.name, Some(&desc), |ui| {
-                let (text, color) = if m.hdr { ("HDR", self.theme.accent_text) } else { ("SDR", pal.weak) };
+                let (text, color) = if m.hdr { ("HDR", pal.accent) } else { ("SDR", pal.weak) };
                 ui.label(RichText::new(text).font(px::title_font(20.0)).color(color));
             });
         }

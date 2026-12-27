@@ -6,7 +6,20 @@ use std::path::{Path, PathBuf};
 pub const SETTINGS_VERSION: u32 = 2;
 
 /// Settings window palettes, by the name stored in settings.json. The first is the default.
-pub const PALETTES: [&str; 3] = ["Neutral", "Dark", "Light"];
+pub const PALETTES: [&str; 2] = ["Dark", "Light"];
+
+/// Stored value and display name. The first position is the default.
+pub const INDICATOR_POSITIONS: [(&str, &str); 5] = [
+    ("top_left", "Top left"),
+    ("top_right", "Top right"),
+    ("bottom_left", "Bottom left"),
+    ("bottom_right", "Bottom right"),
+    ("off", "Off"),
+];
+
+/// Maximum MP4 and WebM output heights, in pixels. Zero keeps the original resolution.
+pub const VIDEO_HEIGHTS: [(u32, &str); 7] =
+    [(0, "Original size"), (2160, "2160p"), (1440, "1440p"), (1080, "1080p"), (720, "720p"), (540, "540p"), (480, "480p")];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -71,6 +84,7 @@ pub struct Settings {
     /// 1..100
     pub video_quality: u32,
     pub video_fps: u32,
+    pub video_max_height: u32,
     pub gif_fps: u32,
     /// GIF width limit in pixels, 0 = original size.
     pub gif_max_width: u32,
@@ -79,6 +93,8 @@ pub struct Settings {
     /// Full screen recording: "cursor_monitor" or "primary"
     pub record_target: String,
     pub show_record_border: bool,
+    pub record_indicator: String,
+    pub indicator_animations: bool,
 
     // --- Audio (MP4 / WebM only) ----------------------------------------
     /// Record what the PC plays (WASAPI loopback of the default output).
@@ -126,12 +142,15 @@ impl Default for Settings {
             webm_encoder: "auto".into(),
             video_quality: 70,
             video_fps: 60,
+            video_max_height: 0,
             gif_fps: 15,
             gif_max_width: 960,
             gif_quality: 80,
             record_cursor: true,
             record_target: "cursor_monitor".into(),
             show_record_border: true,
+            record_indicator: INDICATOR_POSITIONS[0].0.into(),
+            indicator_animations: true,
             record_system_audio: true,
             record_microphone: false,
             microphone_device: String::new(),
@@ -195,6 +214,12 @@ impl Settings {
         if !["mixed", "separate"].contains(&self.audio_tracks.as_str()) {
             self.audio_tracks = d.audio_tracks.clone();
         }
+        if !INDICATOR_POSITIONS.iter().any(|&(id, _)| id == self.record_indicator) {
+            self.record_indicator = d.record_indicator;
+        }
+        if !VIDEO_HEIGHTS.iter().any(|&(height, _)| height == self.video_max_height) {
+            self.video_max_height = d.video_max_height;
+        }
         if self.mp4_encoder.trim().is_empty() {
             self.mp4_encoder = "auto".into();
         }
@@ -213,9 +238,8 @@ impl Settings {
         self.tonemap_knee = if self.tonemap_knee.is_finite() { self.tonemap_knee.clamp(0.5, 0.98) } else { d.tonemap_knee };
         self.highlight_desaturation =
             if self.highlight_desaturation.is_finite() { self.highlight_desaturation.clamp(0.0, 1.0) } else { d.highlight_desaturation };
-        // Preserve the preferred brightness of older themes. Viewfinder was the default.
+        // Retired defaults, including Neutral, fall back to the first palette.
         match self.palette.as_str() {
-            "Darkroom" | "Long Exposure" => self.palette = "Dark".into(),
             "Golden Hour" | "Cyanotype" => self.palette = "Light".into(),
             name if PALETTES.contains(&name) => {}
             _ => self.palette = d.palette,
@@ -329,6 +353,40 @@ mod tests {
     }
 
     #[test]
+    fn recording_indicator_defaults_preserve_existing_preferences() {
+        let s =
+            Settings::from_json(r#"{"settings_version":2,"video_fps":144,"show_record_border":false,"audio_tracks":"separate"}"#).unwrap();
+        assert_eq!(s.record_indicator, "top_left");
+        assert!(s.indicator_animations);
+        assert_eq!(s.video_max_height, 0);
+        assert_eq!(s.video_fps, 144);
+        assert!(!s.show_record_border);
+        assert_eq!(s.audio_tracks, "separate");
+    }
+
+    #[test]
+    fn video_height_limits_round_trip_independently_of_gif_width() {
+        for height in [0, 2160, 1440, 1080, 720, 540, 480] {
+            let s = Settings { video_max_height: height, gif_max_width: 640, ..Settings::default() };
+            assert_eq!(Settings::from_json(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+        }
+        let s = Settings::from_json(r#"{"video_max_height":999,"gif_max_width":1280}"#).unwrap();
+        assert_eq!(s.video_max_height, 0);
+        assert_eq!(s.gif_max_width, 1280);
+    }
+
+    #[test]
+    fn recording_indicator_positions_and_animation_preference_round_trip() {
+        for id in ["top_left", "top_right", "bottom_left", "bottom_right", "off"] {
+            let s = Settings { record_indicator: id.into(), indicator_animations: false, ..Settings::default() };
+            assert_eq!(Settings::from_json(&serde_json::to_string(&s).unwrap()).unwrap(), s);
+        }
+        let s = Settings::from_json(r#"{"record_indicator":"unknown","indicator_animations":false}"#).unwrap();
+        assert_eq!(s.record_indicator, "top_left");
+        assert!(!s.indicator_animations);
+    }
+
+    #[test]
     fn portable_defaults_follow_the_executable_and_absolute_paths_stay_fixed() {
         let mut s = Settings::default();
         let dir = std::env::temp_dir().join("portable");
@@ -342,10 +400,14 @@ mod tests {
 
     #[test]
     fn palette_names_migrate_and_round_trip() {
-        assert_eq!(Settings::default().palette, "Neutral");
+        assert_eq!(PALETTES, ["Dark", "Light"]);
+        assert_eq!(Settings::default().palette, "Dark");
         for (old, expected) in [
-            ("Viewfinder", "Neutral"),
-            ("Neon", "Neutral"),
+            ("Dark", "Dark"),
+            ("Light", "Light"),
+            ("Neutral", "Dark"),
+            ("Viewfinder", "Dark"),
+            ("Neon", "Dark"),
             ("Darkroom", "Dark"),
             ("Long Exposure", "Dark"),
             ("Golden Hour", "Light"),

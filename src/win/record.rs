@@ -169,6 +169,17 @@ pub struct RecordConfig {
     pub output: PathBuf,
 }
 
+impl RecordConfig {
+    pub fn output_size(&self, width: u32, height: u32) -> (u32, u32) {
+        let settings = &self.settings;
+        if Container::from_setting(&settings.video_format) == Container::Gif {
+            encoders::gif_size(width, height, settings.gif_max_width)
+        } else {
+            encoders::video_size(width, height, settings.video_max_height)
+        }
+    }
+}
+
 pub struct RecordResult {
     pub path: PathBuf,
     pub frames: u64,
@@ -202,10 +213,15 @@ impl Recorder {
     }
 }
 
-pub fn start(cfg: RecordConfig, on_done: Box<dyn FnOnce(Result<RecordResult, String>) + Send>) -> Recorder {
+pub(super) fn start(
+    cfg: RecordConfig,
+    monitor: RECT,
+    on_done: Box<dyn FnOnce(Result<RecordResult, String>) + Send>,
+) -> (Recorder, Option<super::indicator::Indicator>) {
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let status = Shared::default();
+    let indicator = super::indicator::Indicator::start(&cfg, monitor, status.clone());
     let progress = status.clone();
     let (s2, d2) = (stop.clone(), done.clone());
     std::thread::spawn(move || {
@@ -217,7 +233,7 @@ pub fn start(cfg: RecordConfig, on_done: Box<dyn FnOnce(Result<RecordResult, Str
         d2.store(true, Ordering::SeqCst);
         on_done(r);
     });
-    Recorder { stop, done, status }
+    (Recorder { stop, done, status }, indicator)
 }
 
 /// Clamp a desktop rectangle to the monitor and make it even-sized
@@ -301,6 +317,11 @@ fn find_monitor(device_name: &str) -> Result<Vec<Monitor>, String> {
     }
 }
 
+pub(super) fn part_path(output: &Path, ext: &str) -> PathBuf {
+    let container = output.extension().unwrap_or_default().to_string_lossy();
+    output.with_extension(format!("{container}.{}.part.{ext}", std::process::id()))
+}
+
 fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordResult, String> {
     let total = Instant::now();
     let s = &cfg.settings;
@@ -316,10 +337,11 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
     }
     let container = Container::from_setting(&s.video_format);
     let fps = if container == Container::Gif { s.gif_fps } else { s.video_fps }.max(1);
-    let encoder = resolve_encoder(cfg, container, w, h)?;
+    let (output_w, output_h) = cfg.output_size(w, h);
+    let encoder = resolve_encoder(cfg, container, output_w, output_h)?;
 
     let final_path = cfg.output.clone();
-    let temp = |ext: &str| final_path.with_extension(format!("{}.{}.part.{ext}", container.ext(), std::process::id()));
+    let temp = |ext: &str| part_path(&final_path, ext);
     let encode_path = temp("mkv");
     let audio_path = temp("mka");
     if encode_path.exists() || audio_path.exists() || temp(container.ext()).exists() || final_path.exists() {
@@ -390,7 +412,7 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
     }
     let finish = Instant::now();
     let staging = temp(container.ext());
-    finalize(cfg, &encode_path, audio.file(), &staging, container, &encoder, fps)?;
+    finalize(cfg, &encode_path, audio.file(), &staging, container, &encoder, (output_w, output_h))?;
 
     unsafe {
         use windows::Win32::System::{
@@ -425,7 +447,7 @@ fn finalize(
     staging: &Path,
     container: Container,
     encoder: &str,
-    fps: u32,
+    output_size: (u32, u32),
 ) -> Result<(), String> {
     let saved = match audio {
         Some(a) => format!("{} and {}", video.display(), a.display()),
@@ -435,7 +457,7 @@ fn finalize(
     cmd.args(["-xerror", "-abort_on", "empty_output_stream"]);
     if container == Container::Gif {
         let s = &cfg.settings;
-        cmd.args(encoders::gif_args(&video.to_string_lossy(), &staging.to_string_lossy(), fps, s.gif_max_width, s.gif_quality));
+        cmd.args(encoders::gif_args(&video.to_string_lossy(), &staging.to_string_lossy(), s.gif_fps.max(1), output_size, s.gif_quality));
     } else {
         cmd.args(["-hide_banner", "-loglevel", "level+warning", "-n", "-i"]).arg(video);
         if let Some(a) = audio {

@@ -21,7 +21,7 @@ impl UiApp {
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(10, 12)))
             .show(ctx, |ui| {
                 for (i, name) in STEPS.iter().enumerate() {
-                    if px::tab(ui, self.theme.tabs, i == step, &format!("{}  {name}", i + 1)).clicked() {
+                    if px::tab(ui, pal, i == step, &format!("{}  {name}", i + 1)).clicked() {
                         action = Some(Action::GoTo(i));
                     }
                     ui.add_space(2.0);

@@ -18,6 +18,7 @@ pub(super) fn record_gdi(
         ffmpeg_input_pix_fmt: "bgra",
         width: w,
         height: h,
+        output_size: cfg.output_size(w, h),
         fps,
         encoder,
         quality: s.video_quality,

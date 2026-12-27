@@ -66,7 +66,7 @@ impl Sink {
             .map_err(|e| format!("could not start ffmpeg: {e}"))?;
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
-        let (size, fps) = ((job.width, job.height), job.fps);
+        let (size, fps) = (job.output_size, job.fps);
         let progress = status.clone();
         let monitor = std::thread::spawn(move || monitor_encoder(BufReader::new(stdout), progress, size, fps));
         // The normal pool, pending GPU readbacks and a final hold command.

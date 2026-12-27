@@ -39,7 +39,7 @@ HDRSnap checks GitHub one minute after startup and every six hours. In **Setting
 
 ## Usage
 
-HDRSnap lives in the tray (orange camera icon). The first launch opens a setup wizard for hotkeys, folders and formats. Double-click the tray icon or pick **Settings...** to change anything later.
+HDRSnap lives in the tray (white camera icon). The first launch opens a setup wizard for hotkeys, folders and formats. Double-click the tray icon or pick **Settings...** to change anything later.
 
 | Action | Default hotkey |
 |---|---|
@@ -49,7 +49,10 @@ HDRSnap lives in the tray (orange camera icon). The first launch opens a setup w
 | Start / stop recording full screen | `Ctrl+Shift+F12` |
 
 - In region selection, drag or click a window. `Enter` takes the whole monitor under the cursor, `Esc` or right-click cancels.
-- While recording, the tray icon turns red. Click it or press the same hotkey to stop.
+- Click the white tray icon or press the same recording hotkey to stop.
+- **Settings > Recording > Recording indicator** lets you pick a corner or turn the indicator off. It starts in the top left and stays out of the recording. Windows must support capture exclusion for it to appear.
+- The indicator shows elapsed time, the amount of data written so far, output resolution and selected frame rate. The final file size can differ, especially for GIFs. Turn off **Animate indicator** to skip the transitions.
+- Under **Settings > Recording > Output resolution**, choose a maximum height for MP4 or WebM. For example, 1080p turns a 5120 × 1440 capture into 3840 × 1080. Smaller captures keep their original size.
 - Full screen recording covers one monitor, the one under the cursor or the primary one (**Settings > Recording**).
 - **Settings > Recording > Audio** turns on system audio and the microphone. MP4 uses AAC, WebM uses Opus and GIFs have no sound. With **Separate tracks**, most players only play the first track.
 - **Settings > HDR** has the roll-off controls, each display's HDR state and a GPU self test.

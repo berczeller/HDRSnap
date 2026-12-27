@@ -1,6 +1,6 @@
 //! App icon: the "camera-film" icon from Pixicons by POC studio (MIT), fill style,
-//! drawn on an 11x11 grid. The title bar draws it in the palette's accent; the exe
-//! and tray icons in assets/ are rendered from it by `regenerate_icon_files` below.
+//! drawn on an 11x11 grid. The executable and README use the Dark accent.
+//! The tray camera stays white throughout a recording.
 
 pub const GRID: [&str; 11] = [
     ".#####.....",
@@ -16,9 +16,6 @@ pub const GRID: [&str; 11] = [
     ".#####.....",
 ];
 
-/// The executable and tray keep their orange icon across all palettes.
-pub const ORANGE: [u8; 4] = [0xff, 0x96, 0x46, 0xff];
-
 /// The icon in one color, `size` x `size` RGBA.
 pub fn render(size: usize, color: [u8; 4]) -> Vec<u8> {
     pixel_ui::render_grid(&GRID, size, |c| (c == b'#').then_some(color))
@@ -28,8 +25,7 @@ pub fn render(size: usize, color: [u8; 4]) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// Tray icon while recording.
-    const RED: [u8; 4] = [0xf0, 0x48, 0x3e, 0xff];
+    const WHITE: [u8; 4] = [255; 4];
     const ICO_SIZES: [usize; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
 
     fn png(size: usize, rgba: &[u8]) -> Vec<u8> {
@@ -64,7 +60,8 @@ mod tests {
     }
 
     fn files() -> [(&'static str, Vec<u8>); 3] {
-        [("app.ico", ico(ORANGE)), ("rec.ico", ico(RED)), ("icon64.png", png(64, &render(64, ORANGE)))]
+        let mint = crate::ui::DARK.accent.to_array();
+        [("app.ico", ico(mint)), ("icon64.png", png(64, &render(64, mint))), ("tray.ico", ico(WHITE))]
     }
 
     /// Writes the icon files. Run after changing the grid or colors:
@@ -81,7 +78,7 @@ mod tests {
     #[test]
     fn icon_files_match_the_grid() {
         let committed: [&[u8]; 3] =
-            [include_bytes!("../assets/app.ico"), include_bytes!("../assets/rec.ico"), include_bytes!("../assets/icon64.png")];
+            [include_bytes!("../assets/app.ico"), include_bytes!("../assets/icon64.png"), include_bytes!("../assets/tray.ico")];
         for ((name, fresh), old) in files().iter().zip(committed) {
             assert!(fresh.as_slice() == old, "assets/{name} is out of date; run regenerate_icon_files");
         }

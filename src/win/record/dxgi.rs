@@ -181,6 +181,7 @@ pub(super) fn record_gpu(
         ffmpeg_input_pix_fmt: if mode == OutMode::Nv12 { "nv12" } else { "rgba" },
         width: w,
         height: h,
+        output_size: cfg.output_size(w, h),
         fps,
         encoder,
         quality: s.video_quality,

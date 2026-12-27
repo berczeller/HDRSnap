@@ -241,10 +241,37 @@ pub fn audio_codec(c: Container) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Round the proportional side to the nearest multiple of two, matching
+/// FFmpeg's -2 scale dimension and the 4:2:0 chroma grid.
+fn proportional(side: u32, from: u32, to: u32) -> u32 {
+    let scaled = (u64::from(side) * u64::from(to) + u64::from(from)) / (2 * u64::from(from));
+    (2 * scaled.max(1)) as u32
+}
+
+/// Cap the height of a video without upscaling smaller captures.
+pub fn video_size(width: u32, height: u32, max_height: u32) -> (u32, u32) {
+    let limit = max_height & !1;
+    if limit == 0 || limit >= height {
+        (width, height)
+    } else {
+        (proportional(width, height, limit), limit)
+    }
+}
+
+pub fn gif_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if max_width == 0 || max_width >= width {
+        (width, height)
+    } else {
+        (max_width, proportional(height, width, max_width))
+    }
+}
+
 pub struct EncodeJob<'a> {
     pub ffmpeg_input_pix_fmt: &'a str, // "nv12" or "bgra"
+    /// Dimensions of capture frames arriving on stdin.
     pub width: u32,
     pub height: u32,
+    pub output_size: (u32, u32),
     pub fps: u32,
     pub encoder: &'a str,
     pub quality: u32,
@@ -258,6 +285,10 @@ pub fn live_args(job: &EncodeJob) -> Vec<String> {
         vec!["-hide_banner".into(), "-loglevel".into(), "warning".into(), "-n".into(), "-abort_on".into(), "empty_output_stream".into()];
     a.extend(crate::recording::video_input_args());
     a.extend(crate::recording::video_timing_args(job.fps));
+    if job.output.ends_with(".mkv") {
+        // Publish video bytes to disk regularly, even on a nearly static desktop.
+        a.extend(["-cluster_time_limit".into(), "500".into(), "-flush_packets".into(), "1".into()]);
+    }
 
     if job.container == Gif {
         // GIF: lossless intermediate first, palette pass when recording stops.
@@ -268,9 +299,12 @@ pub fn live_args(job: &EncodeJob) -> Vec<String> {
 
     let e = info(job.encoder).unwrap_or_else(|| info("libx264").unwrap());
     let qv = quantizer(e, job.quality).to_string();
+    let (w, h) = job.output_size;
     if job.ffmpeg_input_pix_fmt != "nv12" {
-        // RGB in (GDI path): convert with the right matrix + range.
-        a.extend(["-vf".into(), "scale=out_color_matrix=bt709:out_range=tv,format=nv12".into()]);
+        // Resize and convert GDI's RGB frames in one pass.
+        a.extend(["-vf".into(), format!("scale={w}:{h}:out_color_matrix=bt709:out_range=tv,format=nv12")]);
+    } else if (w, h) != (job.width, job.height) {
+        a.extend(["-vf".into(), format!("scale={w}:{h}")]);
     }
     a.extend(["-c:v".into(), e.id.into()]);
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
@@ -372,13 +406,13 @@ pub fn audio_probe_args(codec: &str) -> Vec<String> {
 }
 
 /// Second pass for GIF: palette per clip, optional downscale.
-pub fn gif_args(input: &str, output: &str, fps: u32, max_width: u32, quality: u32) -> Vec<String> {
+pub fn gif_args(input: &str, output: &str, fps: u32, output_size: (u32, u32), quality: u32) -> Vec<String> {
     let q = quality.clamp(1, 100);
     let colors = (32 + (q * 224) / 100).min(256);
     let dither = if q >= 60 { "sierra2_4a" } else { "bayer:bayer_scale=3" };
-    let scale = if max_width > 0 { format!("scale='min({max_width},iw)':-2:flags=lanczos,") } else { String::new() };
+    let (w, h) = output_size;
     let filter = format!(
-        "fps={fps},{scale}split[a][b];[a]palettegen=max_colors={colors}:stats_mode=diff[p];[b][p]paletteuse=dither={dither}:diff_mode=rectangle"
+        "fps={fps},scale={w}:{h}:flags=lanczos,split[a][b];[a]palettegen=max_colors={colors}:stats_mode=diff[p];[b][p]paletteuse=dither={dither}:diff_mode=rectangle"
     );
     ["-hide_banner", "-loglevel", "level+warning", "-n", "-i", input, "-vf", &filter, "-loop", "0", output]
         .iter()
@@ -440,11 +474,24 @@ mod tests {
     }
 
     #[test]
+    fn downscaling_preserves_shape_and_skips_smaller_captures() {
+        assert_eq!(video_size(5120, 1440, 0), (5120, 1440));
+        assert_eq!(video_size(5120, 1440, 1080), (3840, 1080));
+        assert_eq!(video_size(2560, 1440, 1080), (1920, 1080));
+        assert_eq!(video_size(1080, 1920, 720), (406, 720));
+        assert_eq!(video_size(1318, 788, 720), (1204, 720));
+        assert_eq!(video_size(640, 360, 720), (640, 360));
+        assert_eq!(gif_size(5120, 1440, 960), (960, 270));
+        assert_eq!(gif_size(640, 360, 960), (640, 360));
+    }
+
+    #[test]
     fn builds_args() {
-        let job = EncodeJob {
+        let mut job = EncodeJob {
             ffmpeg_input_pix_fmt: "nv12",
             width: 5120,
             height: 1440,
+            output_size: (5120, 1440),
             fps: 60,
             encoder: "hevc_nvenc",
             quality: 70,
@@ -458,7 +505,15 @@ mod tests {
         assert!(a.contains("-c:v hevc_nvenc"));
         assert!(a.contains("-tag:v hvc1"));
         assert!(a.ends_with("out.mp4"));
-        let g = gif_args("in.mkv", "o.gif", 15, 960, 80).join(" ");
+        assert!(!a.contains("-vf"));
+        job.output_size = video_size(job.width, job.height, 1080);
+        let a = live_args(&job).join(" ");
+        assert!(a.contains("-vf scale=3840:1080 "));
+        job.ffmpeg_input_pix_fmt = "bgra";
+        let a = live_args(&job).join(" ");
+        assert!(a.contains("-vf scale=3840:1080:out_color_matrix=bt709:out_range=tv,format=nv12"));
+        let g = gif_args("in.mkv", "o.gif", 15, gif_size(5120, 1440, 960), 80).join(" ");
+        assert!(g.contains("scale=960:270"));
         assert!(g.contains("palettegen=max_colors=211"));
     }
 

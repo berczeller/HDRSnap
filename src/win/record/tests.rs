@@ -7,7 +7,7 @@ fn failed_conversion_preserves_source() {
     let input = root.join("part.mkv");
     std::fs::write(&input, b"footage").unwrap();
     let cfg = config(root, "gif", root.join("missing-encoder.exe"));
-    assert!(finalize(&cfg, &input, None, &root.join("part.gif"), Container::Gif, "gif", 30).is_err());
+    assert!(finalize(&cfg, &input, None, &root.join("part.gif"), Container::Gif, "gif", (128, 128)).is_err());
     assert_eq!(std::fs::read(&input).unwrap(), b"footage");
 }
 
@@ -31,6 +31,7 @@ fn synthetic_recordings() {
         let root = cleanup.path().to_path_buf();
         let mut cfg = config(&root, container.ext(), ffmpeg.clone());
         cfg.settings.video_format = container.ext().to_string();
+        cfg.settings.gif_fps = 30;
         cfg.settings.audio_tracks = if container == Container::Mp4 { "separate" } else { "mixed" }.into();
         let stage = root.join(format!("part.{}", container.ext()));
         let input = root.join("part.mkv");
@@ -42,6 +43,7 @@ fn synthetic_recordings() {
             ffmpeg_input_pix_fmt: "bgra",
             width: 128,
             height: 128,
+            output_size: cfg.output_size(128, 128),
             fps: 30,
             encoder,
             quality: 75,
@@ -58,7 +60,7 @@ fn synthetic_recordings() {
         assert_eq!(stats.missed(), 8);
         assert_eq!(stats.unique, 4);
         assert!(status.lock().unwrap().warnings.is_empty());
-        finalize(&cfg, &input, audio.file(), &stage, container, encoder, 30).unwrap();
+        finalize(&cfg, &input, audio.file(), &stage, container, encoder, job.output_size).unwrap();
         assert!(!input.exists());
         let map = match container {
             Container::Mp4 => "0:a:1",
@@ -78,6 +80,53 @@ fn synthetic_recordings() {
         cleanup.close().unwrap();
     }
 }
+#[test]
+#[ignore = "requires the bundled FFmpeg and ffprobe"]
+fn scaled_recordings_match_indicator() {
+    let ffmpeg = PathBuf::from("vendor/ffmpeg/ffmpeg.exe").canonicalize().unwrap();
+    for (container, encoder, format, width, height, cap, expected) in [
+        (Container::Mp4, "libx264", "nv12", 5120, 1440, 1080, (3840, 1080)),
+        (Container::Webm, "libvpx-vp9", "bgra", 1318, 788, 720, (1204, 720)),
+        (Container::Mp4, "libx264", "bgra", 640, 360, 720, (640, 360)),
+        (Container::Gif, "gif", "rgba", 512, 144, 720, (320, 90)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut cfg = config(root, container.ext(), ffmpeg.clone());
+        cfg.settings.video_format = container.ext().into();
+        cfg.settings.video_max_height = cap;
+        cfg.settings.gif_max_width = 320;
+        cfg.settings.gif_fps = 30;
+        let video = root.join("video.mkv");
+        let job = EncodeJob {
+            ffmpeg_input_pix_fmt: format,
+            width,
+            height,
+            output_size: cfg.output_size(width, height),
+            fps: 30,
+            encoder,
+            quality: 60,
+            container,
+            output: &video.to_string_lossy(),
+        };
+        assert_eq!(job.output_size, expected);
+        let mut sink = Sink::spawn(&ffmpeg, &encoders::live_args(&job), &root.join("log"), &job, &Shared::default()).unwrap();
+        let pixels = (width * height) as usize;
+        for tick in 1..=3 {
+            sink.submit(vec![128; if format == "nv12" { pixels * 3 / 2 } else { pixels * 4 }], tick);
+        }
+        sink.finish().unwrap();
+        finalize(&cfg, &video, None, &root.join(format!("part.{}", container.ext())), container, encoder, job.output_size).unwrap();
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
+            .arg(&cfg.output)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        assert_eq!(String::from_utf8(probe.stdout).unwrap().trim(), format!("{},{}", expected.0, expected.1));
+    }
+}
+
 #[test]
 #[ignore = "requires Direct3D"]
 fn gpu_conversion() {
@@ -129,6 +178,7 @@ fn exercise_pipeline(width: u32, height: u32, encoder: &str, seconds: u64, slow:
         ffmpeg_input_pix_fmt: "nv12",
         width,
         height,
+        output_size: cfg.output_size(width, height),
         fps: 60,
         encoder,
         quality: 65,
@@ -159,7 +209,7 @@ fn exercise_pipeline(width: u32, height: u32, encoder: &str, seconds: u64, slow:
         health.check(start.elapsed(), sink.stats.unique, 60, &mut audio, &status);
     }
     let stats = finish_with_audio(sink, &mut audio, &status, start, 60).unwrap();
-    finalize(&cfg, &video, audio.file(), &root.join("stage.mp4"), Container::Mp4, encoder, 60).unwrap();
+    finalize(&cfg, &video, audio.file(), &root.join("stage.mp4"), Container::Mp4, encoder, job.output_size).unwrap();
     let warnings = &status.lock().unwrap().warnings;
     println!(
         "capture={:?} submitted={} missed={} repeats={} warnings={warnings:?}",
@@ -235,7 +285,7 @@ fn truncated_merge_keeps_both_inputs_and_original_logs() {
     bytes[half..].fill(0);
     for (name, damaged) in [("partial.mp4", &bytes[..half]), ("corrupt.mp4", &bytes[..])] {
         std::fs::write(&video, damaged).unwrap();
-        let err = finalize(&cfg, &video, Some(&audio), &root.join(name), Container::Mp4, "libx264", 30).unwrap_err();
+        let err = finalize(&cfg, &video, Some(&audio), &root.join(name), Container::Mp4, "libx264", (128, 128)).unwrap_err();
         assert!(err.contains("Kept"));
         assert_eq!(std::fs::read(&video).unwrap(), damaged);
         assert_eq!(std::fs::read(&audio).unwrap(), before);

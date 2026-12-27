@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.7.0] - 2026-12-27
+
+### Added
+- A recording indicator shows elapsed time, data written, output resolution and selected frame rate. It starts in the top left. You can move it to any corner, turn off animations or hide it.
+- A floppy disk appears after a successful save when animations are on.
+- MP4 and WebM recordings can use a lower output resolution while keeping the original aspect ratio. Smaller captures stay at their original size.
+
+### Changed
+- Dark is the default theme. Light uses inverted colors. Existing Neutral settings switch to Dark.
+- The camera icon is mint in the app and stays white in the tray during recording.
+
 ## [0.6.0] - 2026-12-26
 
 ### Fixed

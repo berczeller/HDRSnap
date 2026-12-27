@@ -1,4 +1,5 @@
 use super::*;
+use hdrsnap_core::settings::{INDICATOR_POSITIONS, VIDEO_HEIGHTS};
 
 #[derive(Clone, Copy)]
 enum Number {
@@ -68,6 +69,17 @@ impl UiApp {
         px::row(ui, pal, "Show border around region", Some("A frame outside the recorded area. It never appears in the video."), |ui| {
             px::check(ui, pal, &mut self.s.show_record_border);
         });
+        px::row(ui, pal, "Recording indicator", Some("Show the timer, file size, resolution and frame rate."), |ui| {
+            let mut position = self.s.record_indicator.as_str();
+            if px::combo(ui, pal, "indicator", &mut position, &INDICATOR_POSITIONS, COMBO_W).changed() {
+                self.s.record_indicator = position.into();
+            }
+        });
+        px::nested(ui, self.s.record_indicator != "off", |ui| {
+            px::row(ui, pal, "Animate indicator", Some("Play transitions when recording starts and stops."), |ui| {
+                px::check(ui, pal, &mut self.s.indicator_animations);
+            });
+        });
         self.audio_rows(ui);
     }
 
@@ -98,10 +110,10 @@ impl UiApp {
         let container = Container::from_setting(&self.s.video_format);
         if container == Container::Gif {
             px::row(ui, pal, "Quality", Some("Higher = more colors and smoother gradients, larger files."), |ui| {
-                px::slider(ui, self.theme.sliders, &mut self.s.gif_quality, 1..=100, 0, "");
+                px::slider(ui, pal, &mut self.s.gif_quality, 1..=100, 0, "");
             });
             px::row(ui, pal, "Frame rate", Some("GIFs above 30 fps get large quickly."), |ui| {
-                px::slider(ui, self.theme.sliders, &mut self.s.gif_fps, 1..=50, 0, "fps");
+                px::slider(ui, pal, &mut self.s.gif_fps, 1..=50, 0, "fps");
             });
             px::row(ui, pal, "Max width", Some("Wider recordings are scaled down. Use 0 for original size."), |ui| {
                 Number::Width.edit(ui, pal, &mut self.s.gif_max_width);
@@ -109,6 +121,15 @@ impl UiApp {
             return;
         }
 
+        px::row(
+            ui,
+            pal,
+            "Output resolution",
+            Some("Limit video height while keeping the aspect ratio. Smaller recordings stay at their original size."),
+            |ui| {
+                px::combo(ui, pal, "videoheight", &mut self.s.video_max_height, &VIDEO_HEIGHTS, COMBO_W);
+            },
+        );
         let current = self.s.encoder_for_format().to_string();
         let auto_label = match self.auto_choice(container) {
             Some(id) => format!("Automatic: {}", encoders::info(id).map(|e| e.label).unwrap_or(id)),
@@ -133,7 +154,7 @@ impl UiApp {
                     ui,
                     pal,
                     &format!(
-                        "{} is limited to {} px wide, so full screen on your {} px display needs HEVC or AV1.",
+                        "{} supports up to {} px wide. For {} px output, lower the resolution or use HEVC or AV1.",
                         info.label,
                         info.max_width,
                         self.max_width()
@@ -149,7 +170,7 @@ impl UiApp {
             }
         }
         px::row(ui, pal, "Quality", Some("Higher = better image, larger files."), |ui| {
-            px::slider(ui, self.theme.sliders, &mut self.s.video_quality, 1..=100, 0, "");
+            px::slider(ui, pal, &mut self.s.video_quality, 1..=100, 0, "");
         });
         px::row(ui, pal, "Frame rate", None, |ui| {
             Number::Fps.edit(ui, pal, &mut self.s.video_fps);

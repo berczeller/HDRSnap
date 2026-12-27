@@ -4,6 +4,7 @@ pub mod capture;
 pub mod cursor;
 pub mod display;
 pub mod gpu;
+mod indicator;
 pub mod install;
 pub mod overlay;
 pub mod record;

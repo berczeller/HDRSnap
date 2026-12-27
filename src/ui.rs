@@ -37,6 +37,7 @@ mod theme;
 mod updates;
 mod wizard;
 
+pub(crate) use theme::DARK;
 use theme::{palette_colors, Theme};
 
 const OPEN_UPDATES: PCWSTR = w!("HDRSnap.ShowUpdates");
@@ -93,7 +94,7 @@ pub fn run(exe_dir: &Path, wizard: bool) {
         .find_map(|a| a.strip_prefix("--zoom=").and_then(|v| v.parse::<f32>().ok()))
         .filter(|z| z.is_finite())
         .map_or_else(window_zoom, |z| z.clamp(0.5, 3.0));
-    let icon = egui::IconData { rgba: crate::icon_grid::render(64, crate::icon_grid::ORANGE), width: 64, height: 64 };
+    let icon = egui::IconData { rgba: crate::icon_grid::render(64, DARK.accent.to_array()), width: 64, height: 64 };
     let viewport = egui::ViewportBuilder::default()
         .with_title(title)
         .with_decorations(false)
@@ -331,7 +332,11 @@ impl UiApp {
     }
 
     fn max_width(&self) -> u32 {
-        self.monitors.iter().map(|m| m.w.max(0) as u32).max().unwrap_or(1920)
+        self.monitors
+            .iter()
+            .map(|m| encoders::video_size(m.w.max(0) as u32, m.h.max(0) as u32, self.s.video_max_height).0)
+            .max()
+            .unwrap_or(1920)
     }
 
     fn save_now(&mut self) -> bool {
@@ -385,7 +390,7 @@ impl UiApp {
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(10, 12)))
             .show(ctx, |ui| {
                 for (p, name) in PAGES {
-                    if px::tab(ui, self.theme.tabs, self.page == p, name).clicked() {
+                    if px::tab(ui, pal, self.page == p, name).clicked() {
                         self.set_listening(None);
                         self.page = p;
                     }
@@ -470,7 +475,10 @@ impl eframe::App for UiApp {
         }
         self.handle_hotkey_input(ctx);
         self.apply_palette(ctx);
-        px::title_bar(ctx, self.theme.base, "HDRSnap", |size, pal| crate::icon_grid::render(size, pal.accent.to_array()));
+        px::title_bar(ctx, self.theme.base, "HDRSnap", |size, _| {
+            // Keep the mint camera legible against the light title bar.
+            px::render_grid(&crate::icon_grid::GRID, size, |c| Some(if c == b'#' { DARK.accent } else { DARK.card }.to_array()))
+        });
         if self.wizard.is_some() {
             self.wizard_ui(ctx);
         } else {
@@ -548,6 +556,45 @@ mod tests {
         assert_eq!(Settings::load(&dir).0.palette, "Light");
         std::fs::remove_file(Settings::file_path(&dir)).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_text_layout_is_identical_across_palettes() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings { check_updates: false, ..Default::default() };
+        let mut app = UiApp::new(dir.path().to_owned(), settings, false);
+        app.ffmpeg = Some(dir.path().join("ffmpeg.exe"));
+        for scale in [1.0, 1.25] {
+            for (page, label) in PAGES {
+                app.page = page;
+                let layouts = PALETTES.map(|palette| {
+                    app.s.palette = palette.into();
+                    app.applied_palette.clear();
+                    let ctx = egui::Context::default();
+                    px::install_fonts(&ctx);
+                    app.apply_palette(&ctx);
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WINDOW_W, WINDOW_H))),
+                        ..Default::default()
+                    };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    let output = ctx.run(input, |ctx| app.settings_ui(ctx));
+                    output
+                        .shapes
+                        .into_iter()
+                        .filter_map(|item| {
+                            if let egui::Shape::Text(text) = item.shape {
+                                Some((text.galley.text().to_owned(), text.pos, text.galley.size()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                });
+                assert!(layouts[0].iter().any(|(s, _, _)| s == label));
+                assert_eq!(layouts[0], layouts[1], "{label} at scale {scale}");
+            }
+        }
     }
 
     #[test]
