@@ -109,7 +109,7 @@ impl UiApp {
         });
         let container = Container::from_setting(&self.s.video_format);
         if container == Container::Gif {
-            px::row(ui, pal, "Quality", Some("Higher = more colors and smoother gradients, larger files."), |ui| {
+            px::row(ui, pal, "Quality", Some("Higher = more colours and smoother gradients, larger files."), |ui| {
                 px::slider(ui, pal, &mut self.s.gif_quality, 1..=100, 0, "");
             });
             px::row(ui, pal, "Frame rate", Some("GIFs above 30 fps get large quickly."), |ui| {

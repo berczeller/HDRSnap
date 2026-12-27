@@ -198,12 +198,7 @@ impl Window {
                 None,
             )?);
             // Never show an overlay that Windows cannot exclude from capture.
-            SetWindowDisplayAffinity(hwnd.0, WDA_EXCLUDEFROMCAPTURE)?;
-            let mut affinity = 0;
-            GetWindowDisplayAffinity(hwnd.0, &mut affinity)?;
-            if affinity != WDA_EXCLUDEFROMCAPTURE.0 {
-                return Err(E_FAIL.into());
-            }
+            super::util::exclude_from_capture(hwnd.0)?;
             let dpi = GetDpiForWindow(hwnd.0).clamp(96, 480) as i32;
             let size = SIZE { cx: (WIDTH as i32 * dpi + 48) / 96, cy: (HEIGHT as i32 * dpi + 48) / 96 };
             let dib = Dib::new(size.cx, size.cy).ok_or_else(windows::core::Error::from_thread)?;

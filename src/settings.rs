@@ -1,14 +1,19 @@
 //! settings.json, stored next to the executable (portable).
 
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
 
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
 
 /// Settings window palettes, by the name stored in settings.json. The first is the default.
-pub const PALETTES: [&str; 2] = ["Dark", "Light"];
+/// "Windows" follows the colors chosen in Windows.
+pub const PALETTES: [&str; 3] = ["Dark", "Light", "Windows"];
 
-/// Stored value and display name. The first position is the default.
+/// Quick menu shortcuts offered in Settings. The first is the default.
+pub const MENU_HOTKEYS: [&str; 2] = ["Alt+F12", "Alt+PrintScreen"];
+
+/// Stored value and display name.
 pub const INDICATOR_POSITIONS: [(&str, &str); 5] = [
     ("top_left", "Top left"),
     ("top_right", "Top right"),
@@ -29,28 +34,24 @@ pub struct Settings {
     pub setup_completed: bool,
 
     // --- General --------------------------------------------------------
-    /// Screenshots folder. Empty = "Screenshots" next to the exe.
+    /// Screenshots folder. Empty = the user's Pictures folder.
     /// Relative paths are relative to the exe folder.
     pub output_folder: String,
-    /// Recordings folder. Empty = "Recordings" next to the exe.
+    /// Recordings folder. Empty = the user's Videos folder.
     pub video_output_folder: String,
-    pub filename_prefix: String,
-    pub video_filename_prefix: String,
     pub copy_to_clipboard: bool,
     pub show_notification: bool,
     /// Check GitHub automatically. Installation always requires a user action.
     pub check_updates: bool,
     pub start_with_windows: bool,
+    /// Add HDRSnap to the menu Windows opens on the desktop.
+    pub desktop_menu: bool,
     /// Settings window palette, one of `PALETTES`.
     pub palette: String,
 
-    // --- Hotkeys --------------------------------------------------------
-    pub hotkey_fullscreen: String,
-    pub hotkey_region: String,
-    /// Start / stop recording of the full screen.
-    pub hotkey_record_fullscreen: String,
-    /// Start / stop recording of a region.
-    pub hotkey_record_region: String,
+    // --- Hotkey ---------------------------------------------------------
+    /// Opens the quick menu, or stops a recording. Empty = off.
+    pub hotkey_menu: String,
 
     // --- Screenshots ----------------------------------------------------
     /// "png" or "jpg"
@@ -117,20 +118,16 @@ impl Default for Settings {
             setup_completed: false,
             output_folder: String::new(),
             video_output_folder: String::new(),
-            filename_prefix: "Screenshot".into(),
-            video_filename_prefix: "Recording".into(),
             copy_to_clipboard: true,
             show_notification: true,
             check_updates: true,
-            start_with_windows: false,
+            start_with_windows: true,
+            desktop_menu: true,
             palette: PALETTES[0].into(),
-            hotkey_fullscreen: "Ctrl+F12".into(),
-            hotkey_region: "Ctrl+Alt+F12".into(),
-            hotkey_record_fullscreen: "Ctrl+Shift+F12".into(),
-            hotkey_record_region: "Ctrl+Alt+Shift+F12".into(),
+            hotkey_menu: MENU_HOTKEYS[0].into(),
             image_format: "png".into(),
-            jpg_quality: 92,
-            png_quality: 70,
+            jpg_quality: 85,
+            png_quality: 75,
             include_cursor_screenshot: false,
             fullscreen_target: "all_monitors".into(),
             tonemap_mode: "auto".into(),
@@ -140,7 +137,7 @@ impl Default for Settings {
             video_format: "mp4".into(),
             mp4_encoder: "auto".into(),
             webm_encoder: "auto".into(),
-            video_quality: 70,
+            video_quality: 75,
             video_fps: 60,
             video_max_height: 0,
             gif_fps: 15,
@@ -149,7 +146,7 @@ impl Default for Settings {
             record_cursor: true,
             record_target: "cursor_monitor".into(),
             show_record_border: true,
-            record_indicator: INDICATOR_POSITIONS[0].0.into(),
+            record_indicator: "top_right".into(),
             indicator_animations: true,
             record_system_audio: true,
             record_microphone: false,
@@ -173,7 +170,8 @@ impl Settings {
                 Ok(s) => (s, None),
                 Err(e) => (Self::default(), Some(format!("settings.json is invalid ({e}); using defaults"))),
             },
-            Err(_) => (Self::default(), None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Self::default(), None),
+            Err(e) => (Self::default(), Some(format!("Could not read settings.json ({e}); using defaults"))),
         }
     }
 
@@ -185,16 +183,50 @@ impl Settings {
         if version < 2 {
             migrate_v1(&mut v);
         }
+        if version < 3 {
+            migrate_v2(&mut v);
+        }
         let s: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
         Ok(s.sanitized())
     }
 
-    pub fn save(&self, exe_dir: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+    /// Apply just this editor's changes to the latest snapshot. Both the tray and
+    /// Settings can write while the other process has pending edits.
+    pub fn merged(&self, base: &Self, latest: &Self) -> io::Result<Self> {
+        if base == latest {
+            return Ok(self.clone().sanitized());
+        }
+        let before = serde_json::to_value(base)?;
+        let edited = serde_json::to_value(self)?;
+        let mut merged = serde_json::to_value(latest)?;
+        for (key, value) in edited.as_object().expect("Settings serializes as an object") {
+            if before[key] != *value {
+                merged[key] = value.clone();
+            }
+        }
+        Ok(serde_json::from_value::<Self>(merged)?.sanitized())
+    }
+
+    pub fn save_changes(&self, exe_dir: &Path, base: &Self) -> io::Result<Self> {
+        Self::update(exe_dir, |latest| self.merged(base, &latest))
+    }
+
+    /// Run the edit against the current file while holding the writer lock.
+    pub fn update(exe_dir: &Path, edit: impl FnOnce(Self) -> io::Result<Self>) -> io::Result<Self> {
         let path = Self::file_path(exe_dir);
+        // The JSON file is replaced by rename, so lock a stable sibling instead.
+        let lock = std::fs::File::options().create(true).truncate(false).write(true).open(path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let (latest, error) = Self::load(exe_dir);
+        if let Some(error) = error {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+        }
+        let next = edit(latest)?;
+        let text = serde_json::to_string_pretty(&next)?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &path)
+        std::fs::rename(&tmp, &path)?;
+        Ok(next)
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -244,19 +276,13 @@ impl Settings {
             name if PALETTES.contains(&name) => {}
             _ => self.palette = d.palette,
         }
-        if self.filename_prefix.trim().is_empty() {
-            self.filename_prefix = d.filename_prefix.clone();
-        }
-        if self.video_filename_prefix.trim().is_empty() {
-            self.video_filename_prefix = d.video_filename_prefix.clone();
-        }
         self
     }
 
-    fn resolve(exe_dir: &Path, s: &str, default: &str) -> PathBuf {
+    fn resolve(exe_dir: &Path, s: &str, default: &Path) -> PathBuf {
         let s = s.trim();
         if s.is_empty() {
-            return exe_dir.join(default);
+            return default.to_path_buf();
         }
         let p = PathBuf::from(s);
         if p.is_absolute() {
@@ -266,12 +292,14 @@ impl Settings {
         }
     }
 
-    pub fn output_dir(&self, exe_dir: &Path) -> PathBuf {
-        Self::resolve(exe_dir, &self.output_folder, "Screenshots")
+    /// Screenshots folder. `pictures` is used when the user hasn't picked one.
+    pub fn output_dir(&self, exe_dir: &Path, pictures: &Path) -> PathBuf {
+        Self::resolve(exe_dir, &self.output_folder, pictures)
     }
 
-    pub fn video_output_dir(&self, exe_dir: &Path) -> PathBuf {
-        Self::resolve(exe_dir, &self.video_output_folder, "Recordings")
+    /// Recordings folder. `videos` is used when the user hasn't picked one.
+    pub fn video_output_dir(&self, exe_dir: &Path, videos: &Path) -> PathBuf {
+        Self::resolve(exe_dir, &self.video_output_folder, videos)
     }
 
     pub fn is_jpg(&self) -> bool {
@@ -292,17 +320,26 @@ impl Settings {
     }
 }
 
-/// v1 (milestone 1) -> v2: new default hotkeys, PNG "compression" -> "Quality".
+/// v1 (milestone 1) -> v2: PNG "compression" -> "Quality".
 fn migrate_v1(v: &mut serde_json::Value) {
     let Some(obj) = v.as_object_mut() else { return };
-    // Only replace hotkeys the user never changed from the old defaults.
-    for (key, old) in [("hotkey_fullscreen", "PrintScreen"), ("hotkey_region", "Ctrl+PrintScreen")] {
-        if obj.get(key).and_then(|x| x.as_str()) == Some(old) {
-            obj.remove(key);
-        }
-    }
     if let Some(level) = obj.remove("png_compression").and_then(|x| x.as_u64()) {
         obj.insert("png_quality".into(), serde_json::json!(((level.min(9) as f64) * 100.0 / 9.0).round() as u64));
+    }
+}
+
+/// Empty paths used to mean portable folders. Preserve them as relative paths
+/// so moving the app still moves the destination. New installs use Windows folders.
+fn migrate_v2(v: &mut serde_json::Value) {
+    let Some(obj) = v.as_object_mut() else { return };
+    for (field, folder) in [("output_folder", "Screenshots"), ("video_output_folder", "Recordings")] {
+        if obj.get(field).is_none_or(|v| v.as_str().is_some_and(|s| s.trim().is_empty())) {
+            obj.insert(field.into(), folder.into());
+        }
+    }
+    if obj.get("setup_completed").and_then(|v| v.as_bool()) == Some(true) {
+        obj.entry("desktop_menu").or_insert(false.into());
+        obj.entry("start_with_windows").or_insert(false.into());
     }
 }
 
@@ -315,7 +352,7 @@ mod tests {
         let s = Settings::from_json(r#"{"settings_version":2,"image_format":"JPEG","jpg_quality":500}"#).unwrap();
         assert_eq!(s.image_format, "jpg");
         assert_eq!(s.jpg_quality, 100);
-        assert_eq!(s.hotkey_fullscreen, "Ctrl+F12");
+        assert_eq!(s.hotkey_menu, "Alt+F12");
         assert!(!s.setup_completed);
     }
 
@@ -328,16 +365,36 @@ mod tests {
     #[test]
     fn migrates_v1() {
         let s = Settings::from_json(
-            r#"{"hotkey_fullscreen":"PrintScreen","hotkey_region":"Alt+F1","png_compression":9,"output_folder":"D:\\Shots"}"#,
+            r#"{"hotkey_fullscreen":"PrintScreen","filename_prefix":"Shot","png_compression":9,"output_folder":"D:\\Shots"}"#,
         )
         .unwrap();
-        assert_eq!(s.hotkey_fullscreen, "Ctrl+F12"); // old default replaced
-        assert_eq!(s.hotkey_region, "Alt+F1"); // user's own choice kept
+        assert_eq!(s.hotkey_menu, "Alt+F12"); // retired hotkeys and file names are ignored
         assert_eq!(s.png_quality, 100);
         assert_eq!(s.png_level(), 9);
         assert_eq!(s.output_folder, "D:\\Shots");
         assert!(!s.setup_completed); // wizard shows once after upgrading
-        assert_eq!(s.settings_version, 2);
+        assert_eq!(s.settings_version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn upgrade_keeps_portable_destinations_and_existing_shell_choices() {
+        let dir = Path::new("portable");
+        for json in
+            [r#"{"setup_completed":true}"#, r#"{"settings_version":2,"setup_completed":true,"output_folder":" ","video_output_folder":""}"#]
+        {
+            let mut s = Settings::from_json(json).unwrap();
+            assert_eq!(s.output_dir(dir, Path::new("P")), dir.join("Screenshots"));
+            assert_eq!(s.video_output_dir(dir, Path::new("V")), dir.join("Recordings"));
+            assert!(!s.desktop_menu && !s.start_with_windows);
+            s.output_folder.clear();
+            s.video_output_folder.clear();
+            s.desktop_menu = true;
+            let reset = Settings::from_json(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(reset, s);
+        }
+        let s =
+            Settings::from_json(r#"{"settings_version":2,"setup_completed":true,"desktop_menu":true,"start_with_windows":true}"#).unwrap();
+        assert!(s.desktop_menu && s.start_with_windows);
     }
 
     #[test]
@@ -345,8 +402,8 @@ mod tests {
         let mut s = Settings::from_json(r#"{"settings_version":2,"output_folder":"Photos","video_output_folder":"Clips"}"#).unwrap();
         let dir = std::env::temp_dir().join("portable");
         assert!(s.check_updates);
-        assert_eq!(s.output_dir(&dir), dir.join("Photos"));
-        assert_eq!(s.video_output_dir(&dir), dir.join("Clips"));
+        assert_eq!(s.output_dir(&dir, Path::new("P")), dir.join("Photos"));
+        assert_eq!(s.video_output_dir(&dir, Path::new("V")), dir.join("Clips"));
         s.check_updates = false;
         let saved = serde_json::to_string(&s).unwrap();
         assert_eq!(Settings::from_json(&saved).unwrap(), s);
@@ -356,7 +413,7 @@ mod tests {
     fn recording_indicator_defaults_preserve_existing_preferences() {
         let s =
             Settings::from_json(r#"{"settings_version":2,"video_fps":144,"show_record_border":false,"audio_tracks":"separate"}"#).unwrap();
-        assert_eq!(s.record_indicator, "top_left");
+        assert_eq!(s.record_indicator, "top_right");
         assert!(s.indicator_animations);
         assert_eq!(s.video_max_height, 0);
         assert_eq!(s.video_fps, 144);
@@ -382,29 +439,31 @@ mod tests {
             assert_eq!(Settings::from_json(&serde_json::to_string(&s).unwrap()).unwrap(), s);
         }
         let s = Settings::from_json(r#"{"record_indicator":"unknown","indicator_animations":false}"#).unwrap();
-        assert_eq!(s.record_indicator, "top_left");
+        assert_eq!(s.record_indicator, "top_right");
         assert!(!s.indicator_animations);
     }
 
     #[test]
-    fn portable_defaults_follow_the_executable_and_absolute_paths_stay_fixed() {
+    fn unset_folders_use_the_windows_ones_and_absolute_paths_stay_fixed() {
         let mut s = Settings::default();
         let dir = std::env::temp_dir().join("portable");
         assert_eq!(Settings::file_path(&dir), dir.join("settings.json"));
-        assert_eq!(s.output_dir(&dir), dir.join("Screenshots"));
-        assert_eq!(s.video_output_dir(&dir), dir.join("Recordings"));
+        let (pictures, videos) = (dir.join("Pictures"), dir.join("Videos"));
+        assert_eq!(s.output_dir(&dir, &pictures), pictures);
+        assert_eq!(s.video_output_dir(&dir, &videos), videos);
         let custom = std::env::temp_dir().join("Captures");
         s.output_folder = custom.to_string_lossy().into_owned();
-        assert_eq!(s.output_dir(&dir), custom);
+        assert_eq!(s.output_dir(&dir, &pictures), custom);
     }
 
     #[test]
     fn palette_names_migrate_and_round_trip() {
-        assert_eq!(PALETTES, ["Dark", "Light"]);
+        assert_eq!(PALETTES, ["Dark", "Light", "Windows"]);
         assert_eq!(Settings::default().palette, "Dark");
         for (old, expected) in [
             ("Dark", "Dark"),
             ("Light", "Light"),
+            ("Windows", "Windows"),
             ("Neutral", "Dark"),
             ("Viewfinder", "Dark"),
             ("Neon", "Dark"),
@@ -418,6 +477,16 @@ mod tests {
             assert_eq!(settings.palette, expected);
             assert!(!settings.check_updates);
             assert_eq!(Settings::from_json(&serde_json::to_string(&settings).unwrap()).unwrap(), settings);
+        }
+    }
+
+    #[test]
+    fn defaults_match_the_documented_values() {
+        let s = Settings::default();
+        assert!(s.start_with_windows && s.desktop_menu);
+        assert_eq!((s.png_quality, s.jpg_quality, s.video_quality, s.gif_quality), (75, 85, 75, 80));
+        for key in MENU_HOTKEYS {
+            assert!(crate::hotkey::parse(key).is_some(), "{key}");
         }
     }
 

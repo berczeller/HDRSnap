@@ -102,17 +102,8 @@ impl Face {
 fn faces() -> &'static [Face; 2] {
     static FACES: OnceLock<[Face; 2]> = OnceLock::new();
     FACES.get_or_init(|| {
-        // Borrow pixel-ui's embedded font once. No GUI context or font parser survives the first call.
-        let ctx = eframe::egui::Context::default();
-        pixel_ui::install_fonts(&ctx);
-        ctx.begin_pass(Default::default());
-        let result = ctx.fonts(|fonts| {
-            let data = &fonts.definitions().font_data["Departure Mono"];
-            let font = FontRef::try_from_slice(&data.font).expect("embedded Departure Mono");
-            [Face::new(&font, 13.0), Face::new(&font, 12.0)]
-        });
-        let _ = ctx.end_pass();
-        result
+        let font = &crate::win::fonts::get().body;
+        [Face::new(font, 13.0), Face::new(font, 12.0)]
     })
 }
 

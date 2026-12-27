@@ -37,12 +37,14 @@ impl UiApp {
                 });
             });
             for name in ["Jersey 15", "Departure Mono"] {
-                ui.collapsing(format!("{name} license"), |ui| {
-                    let license = font_license(name).unwrap_or("See THIRD_PARTY_NOTICES.md for the full license.");
+                ui.collapsing(format!("{name} licence"), |ui| {
+                    let license = font_license(name).unwrap_or("See THIRD_PARTY_NOTICES.md for the full licence.");
                     ui.add(egui::Label::new(RichText::new(license).small()).wrap());
                 });
             }
         });
+
+        self.updates_section(ui);
 
         px::section(ui, pal, "Diagnostics");
         px::card(ui, pal, |ui| {

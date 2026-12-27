@@ -1,4 +1,5 @@
 use super::*;
+use crate::win::util::WindowsColors;
 use egui::Color32;
 
 pub(crate) const DARK: Colors = Colors::from_hex(false, [0x191b1f, 0x25282d, 0xf2f4f7, 0xb6bfcb, 0x64dbc4]);
@@ -7,8 +8,42 @@ fn negative(c: Color32) -> Color32 {
     Color32::from_rgb(255 - c.r(), 255 - c.g(), 255 - c.b())
 }
 
+fn rgb([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// Windows 11's own surfaces and text, plus the user's accent. Windows draws
+/// its controls with the second lightest shade in dark mode and a darker one
+/// in light mode. If that shade is hard to read here, use the closest one that
+/// isn't, and as a last resort move it toward the text color.
+fn from_windows(w: &WindowsColors) -> Colors {
+    let base = if w.light {
+        Colors::from_hex(true, [0xf3f3f3, 0xfbfbfb, 0x1b1b1b, 0x5d5d5d, 0])
+    } else {
+        Colors::from_hex(false, [0x202020, 0x2b2b2b, 0xffffff, 0xc5c5c5, 0])
+    };
+    let track = Pal::new(base).track;
+    let readable = |c: Color32| {
+        px::contrast(c, base.card) >= 4.5
+            && px::contrast(c, base.bg) >= 4.5
+            && px::contrast(c, track) >= 3.0
+            && px::contrast(c, px::ink_for(c)) >= 4.5
+    };
+    let order: &[usize] = if w.light { &[4, 5, 6] } else { &[1, 0] };
+    let first = rgb(w.accents[order[0]]);
+    let accent = order
+        .iter()
+        .map(|&i| rgb(w.accents[i]))
+        .chain((1..=20).map(|i| px::mix(first, base.text, i as f32 / 20.0)))
+        .find(|c| readable(*c))
+        .unwrap_or(base.text);
+    Colors { accent, ..base }
+}
+
 pub(super) fn palette_colors(name: &str) -> Colors {
-    if name == "Light" {
+    if name == "Windows" {
+        from_windows(&crate::win::util::windows_colors())
+    } else if name == "Light" {
         Colors {
             light: true,
             bg: negative(DARK.bg),
@@ -22,15 +57,32 @@ pub(super) fn palette_colors(name: &str) -> Colors {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Theme {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Theme {
     pub base: Pal,
     pub buttons: Pal,
 }
 
 impl Theme {
     pub fn new(name: &str) -> Self {
-        let mut base = Pal::new(palette_colors(name));
+        let colors = palette_colors(name);
+        if name == "Windows" {
+            Self::neutral(colors)
+        } else {
+            Self::own(colors)
+        }
+    }
+
+    /// Gray edges, as in Windows, strong enough to outline controls.
+    fn neutral(colors: Colors) -> Self {
+        let mut base = Pal::new(colors);
+        base.control_border = Color32::from_gray(if base.light { 122 } else { 142 });
+        let outline = Color32::from_gray(if base.light { 133 } else { 117 });
+        Self { base, buttons: Pal { control_border: outline, ..base } }
+    }
+
+    fn own(colors: Colors) -> Self {
+        let mut base = Pal::new(colors);
         let edge = Color32::from_rgb(133, 142, 155);
         let button_text = Color32::from_rgb(250, 252, 255);
         let buttons = if base.light {
@@ -55,8 +107,9 @@ impl Theme {
         // egui uses this shade as a hover fill behind normal body text.
         let hover = px::mix(self.base.control, self.base.text, 0.15);
         px::apply_style(ctx, Pal { control_border: hover, ..self.base });
+        let control_height = px::snap_len(ctx, 29.0);
         ctx.style_mut(|style| {
-            style.spacing.interact_size.y = 29.0;
+            style.spacing.interact_size.y = control_height;
         });
     }
 }
@@ -89,9 +142,39 @@ mod tests {
     }
 
     #[test]
+    fn windows_accent_is_used_as_is_when_readable() {
+        let accents = [[153, 235, 255], [76, 194, 255], [0, 145, 248], [0, 120, 212], [0, 103, 192], [0, 62, 146], [0, 26, 104]];
+        assert_eq!(from_windows(&WindowsColors { light: false, accents }).accent, rgb(accents[1]));
+        assert_eq!(from_windows(&WindowsColors { light: true, accents }).accent, rgb(accents[4]));
+    }
+
+    #[test]
     fn palette_contrast_matches_the_surface_each_color_uses() {
-        for name in PALETTES {
-            let theme = Theme::new(name);
+        // Windows' default blue, then accents from black to white, including muted and neon ones.
+        let shades = |[r, g, b]: [u8; 3]| -> [[u8; 3]; 7] {
+            std::array::from_fn(|i| {
+                let t = (i as f32 - 3.0) / 4.0;
+                [r, g, b].map(|c| (if t < 0.0 { c as f32 + (255.0 - c as f32) * -t } else { c as f32 * (1.0 - t) }) as u8)
+            })
+        };
+        let picks = [
+            [0, 120, 212],
+            [0, 0, 0],
+            [255, 255, 255],
+            [128, 128, 128],
+            [57, 105, 156],
+            [255, 255, 0],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [92, 45, 145],
+        ];
+        let windows = picks.into_iter().flat_map(|c| {
+            [false, true].map(|light| {
+                (format!("Windows {c:?} light={light}"), Theme::neutral(from_windows(&WindowsColors { light, accents: shades(c) })))
+            })
+        });
+        for (name, theme) in PALETTES.map(|n| (n.to_string(), Theme::new(n))).into_iter().chain(windows) {
             let pal = theme.base;
             for surface in [pal.bg, pal.card] {
                 assert!(px::contrast(pal.text, surface) >= 7.0, "{name}: primary text");

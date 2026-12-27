@@ -20,9 +20,9 @@ pub(super) enum State {
 }
 
 impl UiApp {
-    pub(super) fn page_updates(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn updates_section(&mut self, ui: &mut egui::Ui) {
         let pal = self.theme.base;
-        px::heading(ui, "Updates");
+        px::section(ui, pal, "Updates");
         let busy = matches!(self.updates, State::Checking(_) | State::Downloading(_) | State::Ready(..) | State::Restarting);
         px::row(ui, pal, "Version", Some(&format!("You're on version {VERSION}")), |ui| {
             if ui.add_enabled_ui(!busy, |ui| px::button(ui, self.theme.buttons, "Check now")).inner.clicked() {

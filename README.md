@@ -15,7 +15,7 @@ Every capture tool I tried treated my HDR desktop as SDR, and my screenshots cam
 - HDR to SDR conversion on the CPU for screenshots and on the GPU for recordings, with an adaptive highlight roll-off.
 - Desktop content comes out exactly as with HDR off, at any **SDR content brightness** setting.
 - System audio and microphone recording, mixed into one track or kept as separate tracks.
-- Hotkey presets (HDRSnap F12, ShareX style, Snipping Tool style) or any custom combination.
+- A quick menu at the pointer with a customizable shortcut.
 - Optional cursor capture.
 
 ## Requirements
@@ -29,34 +29,35 @@ Every capture tool I tried treated my HDR desktop as SDR, and my screenshots cam
 1. Download the portable ZIP from [Releases](https://github.com/berczeller/HDRSnap/releases).
 2. Extract the whole folder somewhere you can write to and run `HDRSnap.exe`.
 
-HDRSnap keeps settings, logs and the default `Screenshots` and `Recordings` folders beside the executable. You can choose other capture folders in Settings.
+HDRSnap keeps settings and logs beside the executable. New installs save screenshots to Pictures and recordings to Videos. Upgrades keep your existing capture folders. Change them in **Settings > General**.
 
 If you used the installer, exit the old tray app and copy `%APPDATA%\HDRSnap\settings.json` into the portable folder before starting it. Existing captures stay where they are.
 
 ## Updates
 
-HDRSnap checks GitHub one minute after startup and every six hours. In **Settings > Updates**, you can turn off automatic checks, check now or install a newer release. HDRSnap verifies the portable ZIP against `SHA256SUMS.txt` before replacing app files and restarting. Your settings and captures stay in place.
+HDRSnap checks GitHub one minute after startup and every six hours. In **Settings > About > Updates**, you can turn off automatic checks, check now or install a newer release. HDRSnap verifies the portable ZIP against `SHA256SUMS.txt` before replacing app files and restarting. Your settings and captures stay in place.
 
 ## Usage
 
-HDRSnap lives in the tray (white camera icon). The first launch opens a setup wizard for hotkeys, folders and formats. Double-click the tray icon or pick **Settings...** to change anything later.
+Press `Alt+F12` or right-click the white camera icon in the tray to open the quick menu. Double-click the tray icon to open Settings. The first launch walks you through the shortcut, folders and formats.
 
-| Action | Default hotkey |
+| Quick menu key | Action |
 |---|---|
-| Capture region | `Ctrl+Alt+F12` |
-| Capture full screen | `Ctrl+F12` |
-| Start / stop recording a region | `Ctrl+Alt+Shift+F12` |
-| Start / stop recording full screen | `Ctrl+Shift+F12` |
+| `1` | Capture a region. |
+| `2` | Capture the full screen. |
+| `3` | Record a region or stop recording. |
+| `4` | Record the full screen. |
+| `M` | Toggle the microphone before recording. |
 
-- In region selection, drag or click a window. `Enter` takes the whole monitor under the cursor, `Esc` or right-click cancels.
-- Click the white tray icon or press the same recording hotkey to stop.
-- **Settings > Recording > Recording indicator** lets you pick a corner or turn the indicator off. It starts in the top left and stays out of the recording. Windows must support capture exclusion for it to appear.
+- Drag to select a region, hold `Shift` for a square or click a window. `Enter` selects the monitor under the pointer. `Esc` cancels.
+- While recording, press the menu shortcut or click the white tray icon to stop and save.
+- **Settings > Recording > Recording indicator** lets you pick a corner or turn the indicator off. New installs use the top right. Windows must support capture exclusion for the indicator to appear.
 - The indicator shows elapsed time, the amount of data written so far, output resolution and selected frame rate. The final file size can differ, especially for GIFs. Turn off **Animate indicator** to skip the transitions.
 - Under **Settings > Recording > Output resolution**, choose a maximum height for MP4 or WebM. For example, 1080p turns a 5120 × 1440 capture into 3840 × 1080. Smaller captures keep their original size.
 - Full screen recording covers one monitor, the one under the cursor or the primary one (**Settings > Recording**).
 - **Settings > Recording > Audio** turns on system audio and the microphone. MP4 uses AAC, WebM uses Opus and GIFs have no sound. With **Separate tracks**, most players only play the first track.
 - **Settings > HDR** has the roll-off controls, each display's HDR state and a GPU self test.
-- Command line: `--capture`, `--record=<seconds>`, `--settings`, `--setup`, `--selftest-gpu`.
+- Command line: `--capture`, `--record=<seconds>`, `--menu`, `--settings`, `--setup`, `--selftest-gpu`.
 
 ## Troubleshooting
 

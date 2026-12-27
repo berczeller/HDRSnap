@@ -1,11 +1,11 @@
-//! Tray application: hidden message window, tray icon + menu, global
-//! hotkeys, screenshots (full screen / region) and recording.
+//! Tray application: hidden message window, tray icon, quick menu and its
+//! hotkey, screenshots (full screen / region) and recording.
 
 use super::capture::{self, Capture, CaptureOptions};
 use super::display::{self, Monitor};
 use super::overlay::{self, Border};
 use super::record::{self, RecordConfig, RecordResult, Recorder};
-use super::{cursor, gpu, util};
+use super::{cursor, gpu, menu, util};
 use hdrsnap_core::encoders::Container;
 use hdrsnap_core::hotkey;
 use hdrsnap_core::imageio::{self, RgbImage};
@@ -34,7 +34,7 @@ static FOUND: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 const TIMER_UPDATE: usize = 4;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_READY: u32 = WM_APP + 4;
-type Ready = (Settings, PathBuf, bool, Result<Capture, String>);
+type Ready = (Settings, PathBuf, String, bool, Result<Capture, String>);
 const WM_CAPTURE_DONE: u32 = WM_APP + 2;
 const WM_RECORD_DONE: u32 = WM_APP + 3;
 const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
@@ -43,31 +43,18 @@ const TIMER_TRAY_RETRY: usize = 1;
 const TIMER_HOTKEY_RESUME: usize = 2;
 const TIMER_REC_TIP: usize = 3;
 
-const HK_FULL: i32 = 1;
-const HK_REGION: i32 = 2;
-const HK_REC_FULL: i32 = 3;
-const HK_REC_REGION: i32 = 4;
-
-// menu command ids
-const CMD_REGION: usize = 1;
-const CMD_FULL: usize = 2;
-const CMD_REC_REGION: usize = 3;
-const CMD_REC_FULL: usize = 4;
-const CMD_REC_STOP: usize = 5;
-const CMD_OPEN_SHOTS: usize = 6;
-const CMD_OPEN_VIDEOS: usize = 7;
-const CMD_SETTINGS: usize = 8;
-const CMD_EXIT: usize = 9;
-const CMD_AUTOSTART: usize = 10;
+const HK_MENU: i32 = 1;
+const WM_MENU: u32 = WM_APP + 9;
 
 /// Messages other HDRSnap processes (settings window, a second launch) send.
 pub const MSG_RELOAD: PCWSTR = w!("HDRSnap.Reload");
 pub const MSG_SUSPEND_HOTKEYS: PCWSTR = w!("HDRSnap.SuspendHotkeys");
 pub const MSG_OPEN_SETTINGS: PCWSTR = w!("HDRSnap.OpenSettings");
+pub const MSG_OPEN_MENU: PCWSTR = w!("HDRSnap.OpenMenu");
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_TRIES: AtomicU32 = AtomicU32::new(0);
-static MSG_IDS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+static MSG_IDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 struct Recording {
     rec: Recorder,
@@ -83,6 +70,8 @@ struct App {
     busy: Arc<AtomicBool>,
     in_overlay: bool,
     last_file: Option<PathBuf>,
+    /// App in use when the menu opened. Files are named after it.
+    capture_app: String,
     recording: Option<Recording>,
     indicator: Option<super::indicator::Indicator>,
     starting_record: bool,
@@ -96,7 +85,7 @@ thread_local! {
 }
 
 /// Borrow app state briefly. Never call anything that pumps messages
-/// (MessageBox, TrackPopupMenu, the overlay...) inside the closure.
+/// (MessageBox, the menu, the overlay...) inside the closure.
 fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> R {
     APP.with(|a| f(a.borrow_mut().as_mut().expect("app not initialised")))
 }
@@ -157,7 +146,7 @@ pub fn run() {
     // `HDRSnap.exe --capture`: one full screen shot with current settings.
     if has("--capture") {
         let (settings, _) = Settings::load(&exe_dir);
-        let r = capture_screens(&settings, false).and_then(|c| save_capture(&settings, &exe_dir, c));
+        let r = capture_screens(&settings, false).and_then(|c| save_capture(&settings, &exe_dir, &util::active_app(), c));
         match r {
             Ok(o) => log!("--capture: {}", o.path.map(|p| p.display().to_string()).unwrap_or_default()),
             Err(e) => log!("--capture failed: {e}"),
@@ -179,9 +168,12 @@ pub fn run() {
     unsafe {
         let mutex = CreateMutexW(None, false, w!("Local\\HDRSnap.SingleInstance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Already running: open its settings instead of a second tray icon.
+            // Already running: open its menu or settings instead of a second tray icon.
             if let Ok(h) = FindWindowW(MAIN_CLASS, None) {
-                let _ = PostMessageW(Some(h), RegisterWindowMessageW(MSG_OPEN_SETTINGS), WPARAM(0), LPARAM(0));
+                // Pass on this process's right to bring a window to the front.
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let msg = if has("--menu") { MSG_OPEN_MENU } else { MSG_OPEN_SETTINGS };
+                let _ = PostMessageW(Some(h), RegisterWindowMessageW(msg), WPARAM(0), LPARAM(0));
             }
             return;
         }
@@ -193,6 +185,7 @@ pub fn run() {
     }
     log!("---- HDRSnap {VERSION} starting from {}", exe_dir.display());
     let (mut settings, err) = Settings::load(&exe_dir);
+    let loaded = settings.clone();
     if let Some(e) = &err {
         log!("{e}");
     }
@@ -202,8 +195,9 @@ pub fn run() {
         settings.start_with_windows = false;
     }
     if err.is_none() {
-        if let Err(e) = settings.save(&exe_dir) {
-            log!("could not write settings.json: {e}");
+        match settings.save_changes(&exe_dir, &loaded) {
+            Ok(saved) => settings = saved,
+            Err(e) => log!("could not write settings.json: {e}"),
         }
     }
     log_displays();
@@ -226,6 +220,7 @@ pub fn run() {
             busy: Arc::new(AtomicBool::new(false)),
             in_overlay: false,
             last_file: None,
+            capture_app: String::new(),
             recording: None,
             indicator: None,
             starting_record: false,
@@ -235,7 +230,7 @@ pub fn run() {
         })
     });
 
-    apply_autostart(false);
+    apply_shell_entries(false);
     ensure_tray_icon(hwnd);
     set_update_timer(hwnd);
     register_hotkeys(true);
@@ -244,6 +239,8 @@ pub fn run() {
     }
     if first_run {
         launch_ui("--setup");
+    } else if has("--menu") {
+        open_menu(hwnd);
     }
     let exe_dir = with_app(|a| a.exe_dir.clone());
     if let Some(ff) = record::ffmpeg_path(&exe_dir) {
@@ -267,7 +264,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: MAIN_CLASS, ..Default::default() };
         RegisterClassW(&wc);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        for (i, name) in [MSG_RELOAD, MSG_SUSPEND_HOTKEYS, MSG_OPEN_SETTINGS].iter().enumerate() {
+        for (i, name) in [MSG_RELOAD, MSG_SUSPEND_HOTKEYS, MSG_OPEN_SETTINGS, MSG_OPEN_MENU].iter().enumerate() {
             MSG_IDS[i].store(RegisterWindowMessageW(*name), Ordering::Relaxed);
         }
         let hwnd = CreateWindowExW(
@@ -352,7 +349,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if with_app(|a| a.settings.check_updates && a.notified_version.as_ref() != Some(&version)) {
                     log!("HDRSnap {version} is available");
                     if with_app(|a| a.settings.show_notification) {
-                        balloon("HDRSnap update available", &format!("Version {version} is ready. Open Settings > Updates to install."));
+                        balloon("HDRSnap update available", &format!("Version {version} is ready. Open Settings > About to install."));
                         with_app(|a| {
                             a.notified_version = Some(version);
                             a.update_balloon = true;
@@ -362,13 +359,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_HOTKEY => {
-                match wp.0 as i32 {
-                    HK_FULL => screenshot(false),
-                    HK_REGION => screenshot(true),
-                    HK_REC_FULL => toggle_record(false),
-                    HK_REC_REGION => toggle_record(true),
-                    _ => {}
+                if wp.0 as i32 == HK_MENU {
+                    menu_hotkey(hwnd);
                 }
+                LRESULT(0)
+            }
+            WM_MENU => {
+                menu_action(hwnd, wp.0, lp.0 != 0);
                 LRESULT(0)
             }
             WM_TRAY => {
@@ -378,7 +375,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             stop_recording();
                         }
                     }
-                    WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                    WM_RBUTTONUP | WM_CONTEXTMENU => open_menu(hwnd),
                     WM_LBUTTONDBLCLK => {
                         if with_app(|a| a.recording.is_none()) {
                             launch_ui("--settings");
@@ -396,8 +393,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_READY => {
-                let (s, dir, region, cap) = *Box::from_raw(lp.0 as *mut Ready);
-                select_and_save(s, dir, region, cap);
+                let (s, dir, app, region, cap) = *Box::from_raw(lp.0 as *mut Ready);
+                select_and_save(s, dir, app, region, cap);
                 LRESULT(0)
             }
             WM_CAPTURE_DONE => {
@@ -462,6 +459,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             m if m != 0 && m == MSG_IDS[2].load(Ordering::Relaxed) => {
                 launch_ui("--settings");
+                LRESULT(0)
+            }
+            m if m != 0 && m == MSG_IDS[3].load(Ordering::Relaxed) => {
+                open_menu(hwnd);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -532,70 +533,122 @@ fn hk_label(s: &str) -> String {
     hotkey::parse(s).map(hotkey::format).unwrap_or_default()
 }
 
-fn show_menu(hwnd: HWND) {
-    let (s, recording, has_ffmpeg) = with_app(|a| {
+// ---------------------------------------------------------------------------
+// Quick menu
+
+fn menu_model() -> menu::Model {
+    use hdrsnap_core::recording::Phase;
+    let (s, phase, has_ffmpeg) = with_app(|a| {
         (a.settings.clone(), a.recording.as_ref().map(|r| r.rec.status.lock().unwrap().phase), record::ffmpeg_path(&a.exe_dir).is_some())
     });
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let add = |id: usize, text: &str, enabled: bool| {
-            let mut flags = MF_STRING;
-            if !enabled {
-                flags |= MF_GRAYED;
-            }
-            let _ = AppendMenuW(menu, flags, id, &HSTRING::from(text));
-        };
-        let sep = || {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        };
-        add(CMD_REGION, &format!("Capture region\t{}", hk_label(&s.hotkey_region)), true);
-        add(CMD_FULL, &format!("Capture full screen\t{}", hk_label(&s.hotkey_fullscreen)), true);
-        sep();
-        use hdrsnap_core::recording::Phase;
-        if let Some(Phase::Finalizing) = recording {
-            add(CMD_REC_STOP, "Saving recording...", false);
-        } else if let Some(Phase::Starting) = recording {
-            add(CMD_REC_STOP, "Cancel recording", true);
-        } else if let Some(Phase::Capturing(t)) = recording {
-            let secs = t.elapsed().as_secs();
-            add(CMD_REC_STOP, &format!("Stop recording ({}:{:02})", secs / 60, secs % 60), true);
+    let theme = crate::ui::Theme::new(&s.palette);
+    menu::Model {
+        pal: theme.base,
+        edge: theme.base.control_border,
+        hotkey: hk_label(&s.hotkey_menu),
+        mic: s.record_microphone,
+        separate: s.audio_tracks == "separate",
+        audio: if !has_ffmpeg {
+            menu::Audio::NoFfmpeg
+        } else if Container::from_setting(&s.video_format) == Container::Gif {
+            menu::Audio::Gif
+        } else if s.record_system_audio {
+            menu::Audio::Ready
         } else {
-            let suffix = if has_ffmpeg { "" } else { " (needs ffmpeg.exe)" };
-            add(CMD_REC_REGION, &format!("Record region{suffix}\t{}", hk_label(&s.hotkey_record_region)), has_ffmpeg);
-            add(CMD_REC_FULL, &format!("Record full screen{suffix}\t{}", hk_label(&s.hotkey_record_fullscreen)), has_ffmpeg);
-        }
-        sep();
-        add(CMD_OPEN_SHOTS, "Open screenshots folder", true);
-        add(CMD_OPEN_VIDEOS, "Open recordings folder", true);
-        sep();
-        let auto_flags = if s.start_with_windows { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = AppendMenuW(menu, auto_flags, CMD_AUTOSTART, w!("Start with Windows"));
-        add(CMD_SETTINGS, "Settings...", true);
-        add(CMD_EXIT, "Exit", true);
-        let _ = SetMenuDefaultItem(menu, CMD_SETTINGS as u32, 0);
+            menu::Audio::MicOnly
+        },
+        rec: match phase {
+            None => menu::Rec::Idle,
+            Some(Phase::Starting) => menu::Rec::Starting,
+            Some(Phase::Capturing(t)) => menu::Rec::Active(t.elapsed().as_secs()),
+            Some(Phase::Finalizing) => menu::Rec::Saving,
+        },
+    }
+}
 
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, None, hwnd, None);
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        match cmd.0 as usize {
-            CMD_REGION => screenshot(true),
-            CMD_FULL => screenshot(false),
-            CMD_REC_REGION => toggle_record(true),
-            CMD_REC_FULL => toggle_record(false),
-            CMD_REC_STOP => stop_recording(),
-            CMD_OPEN_SHOTS => open_dir(with_app(|a| a.settings.output_dir(&a.exe_dir))),
-            CMD_OPEN_VIDEOS => open_dir(with_app(|a| a.settings.video_output_dir(&a.exe_dir))),
-            CMD_SETTINGS => launch_ui("--settings"),
-            CMD_AUTOSTART => toggle_autostart(),
-            CMD_EXIT => {
-                let _ = DestroyWindow(hwnd);
-            }
-            _ => {}
+/// Open the menu at the pointer: shortcut, tray icon or desktop menu.
+fn open_menu(hwnd: HWND) {
+    if with_app(|a| a.in_overlay) {
+        return;
+    }
+    // Name files after the app in use, before the menu takes its place.
+    let app = util::active_app();
+    with_app(|a| a.capture_app = app);
+    if let Err(e) = menu::open(hwnd, WM_MENU, menu_model(), cursor_point()) {
+        log!("could not open the menu: {e}");
+    }
+}
+
+/// The shortcut stops a recording, cancels a selection, or toggles the menu.
+fn menu_hotkey(hwnd: HWND) {
+    if with_app(|a| a.recording.is_some()) {
+        menu::close(true);
+        stop_recording();
+    } else if with_app(|a| a.in_overlay) {
+        overlay::cancel();
+    } else if menu::is_open() {
+        menu::close(true);
+    } else {
+        open_menu(hwnd);
+    }
+}
+
+fn menu_action(hwnd: HWND, id: usize, enable_mic: bool) {
+    use menu::Action::*;
+    let Some(action) = menu::Action::from_id(id) else {
+        if menu::is_open() {
+            menu::update(menu_model());
+        }
+        return;
+    };
+    if matches!(action, ShotRegion | ShotScreen | RecRegion | RecScreen) {
+        // Let the desktop redraw without the menu before anything is captured.
+        for _ in 0..2 {
+            let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
         }
     }
+    match action {
+        ShotRegion => screenshot(true),
+        ShotScreen => screenshot(false),
+        // The state can change between the click and this message.
+        RecRegion | RecScreen if with_app(|a| a.recording.is_some()) => {}
+        RecRegion => start_record(true),
+        RecScreen => start_record(false),
+        Stop => {
+            if with_app(|a| a.recording.is_some()) {
+                stop_recording();
+            }
+        }
+        Mic => change_setting(|s| s.record_microphone = enable_mic),
+        Mixed => change_setting(|s| s.audio_tracks = "mixed".into()),
+        Separate => change_setting(|s| s.audio_tracks = "separate".into()),
+        Pictures => open_dir(with_app(|a| util::screenshots_dir(&a.settings, &a.exe_dir))),
+        Videos => open_dir(with_app(|a| util::recordings_dir(&a.settings, &a.exe_dir))),
+        Settings => launch_ui("--settings"),
+        Exit => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+    }
+}
+
+fn change_setting(edit: impl FnOnce(&mut Settings)) {
+    let dir = with_app(|a| a.exe_dir.clone());
+    let saved = Settings::update(&dir, |mut draft| {
+        edit(&mut draft);
+        Ok(draft)
+    });
+    match saved {
+        Ok(next) => with_app(|a| {
+            // Leave unrelated changes for MSG_RELOAD and its side effects.
+            a.settings.record_microphone = next.record_microphone;
+            a.settings.audio_tracks = next.audio_tracks;
+        }),
+        Err(e) => {
+            log!("could not write settings.json: {e}");
+            balloon("Settings problem", &e.to_string());
+        }
+    }
+    menu::update(menu_model());
 }
 
 fn launch_ui(arg: &str) {
@@ -607,32 +660,34 @@ fn launch_ui(arg: &str) {
 
 fn reload_settings() {
     let checks = with_app(|a| a.settings.check_updates);
-    let (err, switched_on) = with_app(|a| {
-        let (s, err) = Settings::load(&a.exe_dir);
+    let (s, err) = with_app(|a| Settings::load(&a.exe_dir));
+    if let Some(e) = err {
+        balloon("Settings problem", &e);
+        return;
+    }
+    let switched_on = with_app(|a| {
         let switched_on = s.start_with_windows && !a.settings.start_with_windows;
         if let Some(indicator) = &a.indicator {
             indicator.update(&s);
         }
         a.settings = s;
-        (err, switched_on)
+        switched_on
     });
     if checks != with_app(|a| a.settings.check_updates) {
         set_update_timer(with_app(|a| a.hwnd));
     }
     log!("settings reloaded");
-    apply_autostart(switched_on);
+    apply_shell_entries(switched_on);
     register_hotkeys(true);
-    if let Some(e) = err {
-        balloon("Settings problem", &e);
+    if menu::is_open() {
+        menu::update(menu_model());
     }
 }
 
 fn unregister_hotkeys() {
     let hwnd = with_app(|a| a.hwnd);
-    for id in [HK_FULL, HK_REGION, HK_REC_FULL, HK_REC_REGION] {
-        unsafe {
-            let _ = UnregisterHotKey(Some(hwnd), id);
-        }
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HK_MENU);
     }
 }
 
@@ -642,53 +697,39 @@ fn register_hotkeys(notify_failures: bool) {
     if suspended {
         return; // settings window is listening for a key combo
     }
-    let mut failed = Vec::new();
-    for (id, text, name) in [
-        (HK_FULL, &s.hotkey_fullscreen, "full screen"),
-        (HK_REGION, &s.hotkey_region, "region"),
-        (HK_REC_FULL, &s.hotkey_record_fullscreen, "record full screen"),
-        (HK_REC_REGION, &s.hotkey_record_region, "record region"),
-    ] {
-        let text = text.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let Some(hk) = hotkey::parse(text) else {
-            log!("could not parse hotkey '{text}'");
-            failed.push(format!("{text} ({name})"));
-            continue;
-        };
-        match unsafe { RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(hk.mods) | MOD_NOREPEAT, hk.vk) } {
-            Ok(()) => log!("hotkey {name} = {}", hotkey::format(hk)),
-            Err(e) => {
-                log!("RegisterHotKey {} failed: {e}", hotkey::format(hk));
-                failed.push(format!("{} ({name})", hotkey::format(hk)));
+    let text = s.hotkey_menu.trim();
+    if text.is_empty() {
+        return;
+    }
+    let Some(hk) = hotkey::parse(text) else {
+        log!("could not parse hotkey '{text}'");
+        balloon("Shortcut unavailable", &format!("\"{text}\" isn't a valid shortcut. Change it in Settings > Hotkeys."));
+        return;
+    };
+    let name = hotkey::format(hk);
+    match unsafe { RegisterHotKey(Some(hwnd), HK_MENU, HOT_KEY_MODIFIERS(hk.mods) | MOD_NOREPEAT, hk.vk) } {
+        Ok(()) => log!("hotkey menu = {name}"),
+        Err(e) => {
+            log!("RegisterHotKey {name} failed: {e}");
+            if notify_failures {
+                balloon("Shortcut unavailable", &format!("Another app already uses {name}. Change it in Settings > Hotkeys."));
             }
         }
     }
-    if notify_failures && !failed.is_empty() {
-        balloon("Hotkey unavailable", &format!("{} already used by another app. Change it in Settings > Hotkeys.", failed.join(", ")));
-    }
 }
 
-/// Tray menu "Start with Windows".
-fn toggle_autostart() {
-    let (on, saved) = with_app(|a| {
-        a.settings.start_with_windows = !a.settings.start_with_windows;
-        (a.settings.start_with_windows, a.settings.save(&a.exe_dir))
-    });
-    if let Err(e) = saved {
-        log!("could not write settings.json: {e}");
+/// Keep Windows' startup and desktop menu entries in line with the settings.
+/// `user_choice`: the user just switched startup on (see util::set_autostart_with).
+fn apply_shell_entries(user_choice: bool) {
+    let (s, exe) = with_app(|a| (a.settings.clone(), a.exe.clone()));
+    if !s.setup_completed {
+        return; // the setup wizard asks first
     }
-    log!("start with Windows: {on}");
-    apply_autostart(on);
-}
-
-/// `user_choice`: the user just switched it on (see util::set_autostart_with).
-fn apply_autostart(user_choice: bool) {
-    let (on, exe) = with_app(|a| (a.settings.start_with_windows, a.exe.clone()));
-    if let Err(e) = util::set_autostart_with(on, &exe, user_choice) {
+    if let Err(e) = util::set_autostart_with(s.start_with_windows, &exe, user_choice) {
         log!("autostart: {e}");
+    }
+    if let Err(e) = util::set_desktop_menu(s.desktop_menu, &exe) {
+        log!("desktop menu: {e}");
     }
 }
 
@@ -774,7 +815,8 @@ fn capture_screens(s: &Settings, all: bool) -> Result<Capture, String> {
 }
 
 fn screenshot(region: bool) {
-    let (s, exe_dir, busy, in_overlay) = with_app(|a| (a.settings.clone(), a.exe_dir.clone(), a.busy.clone(), a.in_overlay));
+    let (s, exe_dir, app, busy, in_overlay) =
+        with_app(|a| (a.settings.clone(), a.exe_dir.clone(), a.capture_app.clone(), a.busy.clone(), a.in_overlay));
     if in_overlay || busy.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -783,12 +825,12 @@ fn screenshot(region: bool) {
         let t = Instant::now();
         let cap = std::panic::catch_unwind(|| capture_screens(&s, region)).unwrap_or_else(|_| Err("Screenshot worker failed".into()));
         log!("captured in {} ms", t.elapsed().as_millis());
-        if !post_box_to(hwnd, WM_READY, (s, exe_dir, region, cap)) {
+        if !post_box_to(hwnd, WM_READY, (s, exe_dir, app, region, cap)) {
             busy.store(false, Ordering::Release);
         }
     });
 }
-fn select_and_save(s: Settings, exe_dir: PathBuf, region: bool, cap: Result<Capture, String>) {
+fn select_and_save(s: Settings, exe_dir: PathBuf, app: String, region: bool, cap: Result<Capture, String>) {
     let busy = with_app(|a| a.busy.clone());
     let mut cap = match cap {
         Ok(c) => c,
@@ -806,7 +848,8 @@ fn select_and_save(s: Settings, exe_dir: PathBuf, region: bool, cap: Result<Capt
             &cap.image,
             cap.origin,
             &rects,
-            "Drag to select  ·  Click a window  ·  Enter: whole monitor  ·  Esc: cancel",
+            "Drag to select  ·  Shift: square  ·  Click a window  ·  Enter: whole monitor  ·  Esc: cancel",
+            with_app(|a| a.recording.is_some()),
         );
         with_app(|a| a.in_overlay = false);
         let Some(r) = sel else {
@@ -819,7 +862,7 @@ fn select_and_save(s: Settings, exe_dir: PathBuf, region: bool, cap: Result<Capt
 
     let hwnd_raw = with_app(|a| a.hwnd.0 as isize);
     std::thread::spawn(move || {
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_capture(&s, &exe_dir, cap)))
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_capture(&s, &exe_dir, &app, cap)))
             .unwrap_or_else(|_| Err("internal error while saving (see hdrsnap.log)".into()))
             .unwrap_or_else(|e| {
                 log!("save failed: {e}");
@@ -831,12 +874,12 @@ fn select_and_save(s: Settings, exe_dir: PathBuf, region: bool, cap: Result<Capt
     });
 }
 
-fn save_capture(s: &Settings, exe_dir: &Path, cap: Capture) -> Result<Outcome, String> {
+fn save_capture(s: &Settings, exe_dir: &Path, app: &str, cap: Capture) -> Result<Outcome, String> {
     let t0 = Instant::now();
-    let dir = s.output_dir(exe_dir);
+    let dir = util::screenshots_dir(s, exe_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create folder {}: {e}", dir.display()))?;
     let ext = if s.is_jpg() { "jpg" } else { "png" };
-    let stem = unique_stem(&dir, &format!("{}_{}", s.filename_prefix, util::timestamp()), ext);
+    let stem = unique_stem(&dir, &format!("{app}_{}", util::timestamp()), ext);
     let path = dir.join(format!("{stem}.{ext}"));
     let r = if s.is_jpg() {
         imageio::save_jpg(&cap.image, &path, s.jpg_quality as u8)
@@ -914,12 +957,9 @@ fn finish_capture(out: Outcome) {
 // ---------------------------------------------------------------------------
 // Recording
 
-fn toggle_record(region: bool) {
-    if with_app(|a| a.recording.is_some()) {
-        stop_recording();
-        return;
-    }
-    let (s, exe_dir, in_overlay, starting) = with_app(|a| (a.settings.clone(), a.exe_dir.clone(), a.in_overlay, a.starting_record));
+fn start_record(region: bool) {
+    let (s, exe_dir, app, in_overlay, starting) =
+        with_app(|a| (a.settings.clone(), a.exe_dir.clone(), a.capture_app.clone(), a.in_overlay, a.starting_record));
     if in_overlay || starting || (region && with_app(|a| a.busy.load(Ordering::Acquire))) {
         return;
     }
@@ -949,7 +989,8 @@ fn toggle_record(region: bool) {
             &cap.image,
             cap.origin,
             &rects,
-            "Select the area to record  ·  Click a window  ·  Enter: whole monitor  ·  Esc: cancel",
+            "Select the area to record  ·  Shift: square  ·  Click a window  ·  Enter: whole monitor  ·  Esc: cancel",
+            false,
         );
         with_app(|a| a.in_overlay = false);
         let Some(r) = sel else {
@@ -976,13 +1017,13 @@ fn toggle_record(region: bool) {
     let rect = record::fit_region(rect, &mon.rect);
 
     let container = Container::from_setting(&s.video_format);
-    let dir = s.video_output_dir(&exe_dir);
+    let dir = util::recordings_dir(&s, &exe_dir);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         balloon("Recording failed", &format!("Can't create {}: {e}", dir.display()));
         return;
     }
     let ext = container.ext();
-    let stem = unique_stem(&dir, &format!("{}_{}", s.video_filename_prefix, util::timestamp()), ext);
+    let stem = unique_stem(&dir, &format!("{app}_{}", util::timestamp()), ext);
     let output = dir.join(format!("{stem}.{ext}"));
 
     let show_border = s.show_record_border && rect != mon.rect;
@@ -1022,10 +1063,10 @@ fn record_for(s: &Settings, exe_dir: &Path, dur: Duration) -> Result<String, Str
     .unwrap_or(0);
     let mon = monitors.get(idx).ok_or("no display")?;
     let container = Container::from_setting(&s.video_format);
-    let dir = s.video_output_dir(exe_dir);
+    let dir = util::recordings_dir(s, exe_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let ext = container.ext();
-    let stem = unique_stem(&dir, &format!("{}_{}", s.video_filename_prefix, util::timestamp()), ext);
+    let stem = unique_stem(&dir, &format!("{}_{}", util::active_app(), util::timestamp()), ext);
     let output = dir.join(format!("{stem}.{ext}"));
     let cfg = RecordConfig {
         device_name: mon.device_name.clone(),

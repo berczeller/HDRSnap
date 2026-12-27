@@ -1,9 +1,9 @@
 //! ShareX-style region selector: a frozen, dimmed image of all monitors.
-//! Drag to select, or hover + click to pick a window; Enter = monitor under
+//! Drag to select (Shift keeps it square), or hover + click to pick a window; Enter = monitor under
 //! the cursor; Esc / right click cancels.
 
 use hdrsnap_core::imageio::RgbImage;
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -15,6 +15,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const ACCENT: COLORREF = COLORREF(0x0047_A0FF); // BGR: orange (#FFA047)
 const MAG_SRC: i32 = 15; // magnifier source size (pixels)
 const MAG_ZOOM: i32 = 10;
+const MK_SHIFT: usize = 4; // mouse message flag
+const CLASS: PCWSTR = w!("HDRSnapRegionOverlay");
+thread_local! {
+    static SELECTOR: std::cell::Cell<HWND> = const { std::cell::Cell::new(HWND(std::ptr::null_mut())) };
+}
 
 pub(super) struct Dib {
     pub(super) dc: HDC,
@@ -81,6 +86,7 @@ struct State {
     windows: Vec<RECT>,
     cursor: POINT, // client coords
     anchor: Option<POINT>,
+    square: bool,        // Shift is held
     hover: Option<RECT>, // client coords
     result: Option<RECT>,
     done: bool,
@@ -89,8 +95,31 @@ struct State {
     hint: String,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.font.into());
+            let _ = DeleteObject(self.small_font.into());
+        }
+    }
+}
+
 fn norm(a: POINT, b: POINT) -> RECT {
     RECT { left: a.x.min(b.x), top: a.y.min(b.y), right: a.x.max(b.x) + 1, bottom: a.y.max(b.y) + 1 }
+}
+
+/// The dragged area, inside a `w` x `h` image. `square` keeps it 1:1 by
+/// following the longer side, and stops at the edge it reaches first.
+fn drag_rect(a: POINT, c: POINT, square: bool, (w, h): (i32, i32)) -> RECT {
+    let mut to = POINT { x: c.x.clamp(0, w - 1), y: c.y.clamp(0, h - 1) };
+    if square {
+        let (sx, sy) = (if to.x < a.x { -1 } else { 1 }, if to.y < a.y { -1 } else { 1 });
+        let room_x = if sx < 0 { a.x } else { w - 1 - a.x };
+        let room_y = if sy < 0 { a.y } else { h - 1 - a.y };
+        let side = (to.x - a.x).abs().max((to.y - a.y).abs()).min(room_x).min(room_y);
+        to = POINT { x: a.x + sx * side, y: a.y + sy * side };
+    }
+    norm(a, to)
 }
 
 fn contains(r: &RECT, p: POINT) -> bool {
@@ -135,7 +164,7 @@ fn collect_windows(exclude: HWND) -> Vec<RECT> {
 
 /// Show the selector. Returns the chosen rectangle in desktop coordinates.
 /// `img` is the frozen screen with its top-left at desktop `origin`.
-pub fn select_region(img: &RgbImage, origin: (i32, i32), monitors: &[RECT], hint: &str) -> Option<RECT> {
+pub fn select_region(img: &RgbImage, origin: (i32, i32), monitors: &[RECT], hint: &str, recording: bool) -> Option<RECT> {
     let (w, h) = (img.width as i32, img.height as i32);
     unsafe {
         let bright = Dib::new(w, h)?;
@@ -209,6 +238,7 @@ pub fn select_region(img: &RgbImage, origin: (i32, i32), monitors: &[RECT], hint
             windows,
             cursor: POINT { x: pt.x - origin.0, y: pt.y - origin.1 },
             anchor: None,
+            square: false,
             hover: None,
             result: None,
             done: false,
@@ -219,18 +249,17 @@ pub fn select_region(img: &RgbImage, origin: (i32, i32), monitors: &[RECT], hint
         update_hover(&mut state);
 
         let hinst = GetModuleHandleW(None).ok()?;
-        let class = w!("HDRSnapRegionOverlay");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
-            lpszClassName: class,
+            lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class,
+            CLASS,
             w!("HDRSnap region"),
             WS_POPUP,
             origin.0,
@@ -243,7 +272,15 @@ pub fn select_region(img: &RgbImage, origin: (i32, i32), monitors: &[RECT], hint
             None,
         )
         .ok()?;
+        if recording {
+            if let Err(e) = super::util::exclude_from_capture(hwnd) {
+                log!("Cannot exclude region selector from the recording: {e}");
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+        }
         let sp: *mut State = &mut *state;
+        SELECTOR.set(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, sp as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -261,16 +298,23 @@ pub fn select_region(img: &RgbImage, origin: (i32, i32), monitors: &[RECT], hint
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        SELECTOR.set(HWND::default());
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
-        let _ = DeleteObject(state.font.into());
-        let _ = DeleteObject(state.small_font.into());
         state.result.map(|r| RECT {
             left: r.left + origin.0,
             top: r.top + origin.1,
             right: r.right + origin.0,
             bottom: r.bottom + origin.1,
         })
+    }
+}
+
+/// Cancel an open selector, as Esc does.
+pub fn cancel() {
+    let hwnd = SELECTOR.get();
+    if !hwnd.is_invalid() {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -300,6 +344,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_MOUSEMOVE => {
                 s.cursor = pt();
+                s.square = wp.0 & MK_SHIFT != 0;
                 if s.anchor.is_none() {
                     update_hover(s);
                 }
@@ -320,12 +365,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         // click: take the hovered window / monitor
                         finish(s, s.hover);
                     } else {
-                        let mut r = norm(a, p);
-                        r.left = r.left.max(0);
-                        r.top = r.top.max(0);
-                        r.right = r.right.min(s.w);
-                        r.bottom = r.bottom.min(s.h);
-                        finish(s, Some(r));
+                        finish(s, Some(drag_rect(a, p, wp.0 & MK_SHIFT != 0, (s.w, s.h))));
                     }
                 }
                 LRESULT(0)
@@ -341,6 +381,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            WM_KEYDOWN | WM_KEYUP if wp.0 == VK_SHIFT.0 as usize => {
+                // Switch right away, without waiting for the mouse to move.
+                s.square = msg == WM_KEYDOWN;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
             WM_KEYDOWN => {
                 match VIRTUAL_KEY(wp.0 as u16) {
                     VK_ESCAPE => finish(s, None),
@@ -353,8 +399,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(0)
             }
+            WM_CLOSE => {
+                finish(s, None);
+                LRESULT(0)
+            }
             WM_ACTIVATEAPP if wp.0 == 0 => {
-                // Alt+Tab away cancels (like ShareX).
                 finish(s, None);
                 LRESULT(0)
             }
@@ -412,13 +461,14 @@ unsafe fn paint(s: &mut State) {
         let _ = BitBlt(dc, 0, 0, s.w, s.h, Some(s.dim.dc), 0, 0, SRCCOPY);
         let c = s.cursor;
         let sel = match s.anchor {
-            Some(a) => Some((norm(a, c), true)),
+            Some(a) => Some((drag_rect(a, c, s.square, (s.w, s.h)), true)),
             None => s.hover.map(|r| (r, false)),
         };
         if let Some((r, dragging)) = sel {
             let _ = BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, Some(s.bright.dc), r.left, r.top, SRCCOPY);
             frame(dc, &r, if dragging { ACCENT } else { COLORREF(0x00C0_C0C0) }, 2);
-            let label = format!("{} × {}", r.right - r.left, r.bottom - r.top);
+            let ratio = if dragging && s.square { "  1:1" } else { "" };
+            let label = format!("{} × {}{ratio}", r.right - r.left, r.bottom - r.top);
             text_box(dc, s.font, &label, r.left, r.top - 34, (s.w, s.h));
         }
 
@@ -527,5 +577,46 @@ impl Drop for Border {
                 let _ = DestroyWindow(*h);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exercise the selector's nested Win32 loop with a synthetic image.
+    #[test]
+    #[ignore]
+    fn live_selector_excludes_and_cancels_its_own_window() {
+        thread_local! {
+            static EXCLUDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        unsafe extern "system" fn stop(_: HWND, _: u32, _: usize, _: u32) {
+            let mut affinity = 0;
+            let ok = unsafe { GetWindowDisplayAffinity(SELECTOR.get(), &mut affinity) }.is_ok();
+            EXCLUDED.set(ok && affinity == WDA_EXCLUDEFROMCAPTURE.0);
+            cancel();
+        }
+        let img = RgbImage { width: 320, height: 160, data: vec![64; 320 * 160 * 3] };
+        let id = unsafe { SetTimer(None, 0, 50, Some(stop)) };
+        assert_ne!(id, 0);
+        let selection = select_region(&img, (200, 200), &[], "Test", true);
+        unsafe { KillTimer(None, id).unwrap() };
+        assert!(selection.is_none() && SELECTOR.get().is_invalid() && EXCLUDED.get());
+    }
+
+    #[test]
+    fn shift_keeps_the_selection_square_in_every_direction() {
+        let (a, bounds) = (POINT { x: 300, y: 300 }, (1000, 800));
+        for (dx, dy) in [(150, 60), (-150, 60), (150, -60), (-60, -150), (900, 900), (-900, 20)] {
+            let c = POINT { x: a.x + dx, y: a.y + dy };
+            let r = drag_rect(a, c, true, bounds);
+            assert_eq!(r.right - r.left, r.bottom - r.top, "{dx},{dy}");
+            assert!(r.left >= 0 && r.top >= 0 && r.right <= bounds.0 && r.bottom <= bounds.1);
+            assert_eq!(if dx < 0 { r.right - 1 } else { r.left }, a.x);
+            assert_eq!(if dy < 0 { r.bottom - 1 } else { r.top }, a.y);
+        }
+        let free = drag_rect(a, POINT { x: 450, y: 360 }, false, bounds);
+        assert_eq!((free.right - free.left, free.bottom - free.top), (151, 61));
     }
 }

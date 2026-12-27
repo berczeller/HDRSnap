@@ -1,5 +1,7 @@
 target/
 settings.json
+settings.json.lock
+settings.json.tmp
 hdrsnap.log
 ffmpeg.log
 ffmpeg-audio.log

@@ -37,15 +37,18 @@ mod theme;
 mod updates;
 mod wizard;
 
-pub(crate) use theme::DARK;
-use theme::{palette_colors, Theme};
+use theme::palette_colors;
+pub(crate) use theme::{Theme, DARK};
 
 const OPEN_UPDATES: PCWSTR = w!("HDRSnap.ShowUpdates");
 const TITLE_SETTINGS: &str = "HDRSnap Settings";
 const TITLE_SETUP: &str = "HDRSnap Setup";
 const WINDOW_W: f32 = 960.0;
 const WINDOW_H: f32 = 658.0 + px::TITLE_BAR_HEIGHT;
-const CONTENT_MARGIN: egui::Margin = egui::Margin { left: 22, right: 18, top: 16, bottom: 8 };
+/// Space on both sides of a page. The footer uses it too, so both line up.
+const PAGE_MARGIN: i8 = 24;
+const SCROLL_STRIP: i8 = 8;
+const NAV_W: f32 = 180.0;
 /// Width of dropdowns in setting rows.
 const COMBO_W: f32 = 230.0;
 
@@ -70,7 +73,9 @@ fn window_zoom() -> f32 {
 
 pub fn run(exe_dir: &Path, wizard: bool) {
     unsafe {
-        let m = CreateMutexW(None, false, w!("Local\\HDRSnap.SettingsWindow"));
+        // Development builds can run beside an installed copy.
+        let lock = if cfg!(debug_assertions) { w!("Local\\HDRSnap.SettingsWindow.Dev") } else { w!("Local\\HDRSnap.SettingsWindow") };
+        let m = CreateMutexW(None, false, lock);
         if GetLastError() == ERROR_ALREADY_EXISTS {
             for t in [TITLE_SETTINGS, TITLE_SETUP] {
                 if let Ok(h) = FindWindowW(PCWSTR::null(), &HSTRING::from(t)) {
@@ -181,17 +186,15 @@ enum Page {
     Screenshots,
     Recording,
     Hdr,
-    Updates,
     About,
 }
 
-const PAGES: [(Page, &str); 7] = [
+const PAGES: [(Page, &str); 6] = [
     (Page::General, "General"),
     (Page::Hotkeys, "Hotkeys"),
     (Page::Screenshots, "Screenshots"),
     (Page::Recording, "Recording"),
     (Page::Hdr, "HDR"),
-    (Page::Updates, "Updates"),
     (Page::About, "About"),
 ];
 
@@ -219,12 +222,14 @@ struct UiApp {
     /// Settings when the window opened, for Revert.
     original: Settings,
     theme: Theme,
-    applied_palette: String,
+    applied_theme: Option<(Theme, f32)>,
+    was_focused: bool,
     page: Page,
     updates: updates::State,
     wizard: Option<usize>,
     wizard_from_settings: bool,
-    listening: Option<hotkeys::HkField>,
+    /// Waiting for the user to press a new shortcut.
+    listening: bool,
     probes: Arc<Mutex<HashMap<&'static str, Probe>>>,
     ffmpeg: Option<PathBuf>,
     ffmpeg_version: Arc<Mutex<String>>,
@@ -232,8 +237,8 @@ struct UiApp {
     /// Microphones as (endpoint ID, name).
     mics: Vec<(String, String)>,
     mic_scan: Option<std::thread::JoinHandle<Vec<(String, String)>>>,
-    /// Open editors keep provisional modifiers while the key is Off.
-    hk_custom: [Option<[bool; 4]>; 4],
+    /// An open editor keeps provisional modifiers while the key is Off.
+    hk_custom: Option<[bool; 4]>,
     /// Windows gives Print Screen to the Snipping Tool.
     prtsc_snipping: bool,
     last_change: Option<Instant>,
@@ -299,8 +304,8 @@ impl UiApp {
             Some("screenshots") => Page::Screenshots,
             Some("recording") => Page::Recording,
             Some("hdr") => Page::Hdr,
-            Some("updates") => Page::Updates,
-            Some("about") => Page::About,
+            // Updates live on the About page.
+            Some("updates" | "about") => Page::About,
             _ => Page::General,
         };
         let step = arg("--step=").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(wizard::STEPS.len() - 1);
@@ -309,13 +314,14 @@ impl UiApp {
             saved: s.clone(),
             original: s.clone(),
             theme: Theme::new(&s.palette),
-            applied_palette: String::new(),
+            applied_theme: None,
+            was_focused: true,
             s,
             page,
             updates: updates::State::default(),
             wizard: if wizard { Some(step) } else { None },
             wizard_from_settings: false,
-            listening: None,
+            listening: false,
             probes,
             ffmpeg,
             ffmpeg_version,
@@ -323,7 +329,7 @@ impl UiApp {
             // own thread: COM there is MTA, whatever the UI thread uses
             mics: Vec::new(),
             mic_scan: Some(std::thread::spawn(win_audio::list_microphones)),
-            hk_custom: [None; 4],
+            hk_custom: None,
             prtsc_snipping: util::print_screen_opens_snipping_tool(),
             last_change: None,
             save_error: None,
@@ -341,11 +347,13 @@ impl UiApp {
 
     fn save_now(&mut self) -> bool {
         self.last_change = None;
-        let next = self.s.clone().sanitized();
-        if let Err(e) = next.save(&self.exe_dir) {
-            self.save_error = Some(e.to_string());
-            return false;
-        }
+        let next = match self.s.save_changes(&self.exe_dir, &self.saved) {
+            Ok(next) => next,
+            Err(e) => {
+                self.save_error = Some(e.to_string());
+                return false;
+            }
+        };
         self.save_error = None;
         self.s = next.clone();
         self.saved = next;
@@ -353,56 +361,99 @@ impl UiApp {
         true
     }
 
-    fn set_listening(&mut self, f: Option<hotkeys::HkField>) {
-        if self.listening.is_none() && f.is_some() {
-            notify_main(MSG_SUSPEND_HOTKEYS, 1);
+    fn set_listening(&mut self, on: bool) {
+        if self.listening != on {
+            notify_main(MSG_SUSPEND_HOTKEYS, on as usize);
         }
-        if self.listening.is_some() && f.is_none() {
-            notify_main(MSG_SUSPEND_HOTKEYS, 0);
+        self.listening = on;
+    }
+
+    /// The quick menu also changes settings. Pick those up when this window
+    /// comes back to the front, so saving here can't undo them.
+    fn reload_if_changed(&mut self, focused: bool) {
+        let returned = focused && !self.was_focused;
+        self.was_focused = focused;
+        if !returned {
+            return;
         }
-        self.listening = f;
+        let (disk, None) = Settings::load(&self.exe_dir) else { return };
+        if disk != self.saved {
+            let Ok(draft) = self.s.merged(&self.saved, &disk) else { return };
+            self.s = draft;
+            self.saved = disk;
+        }
     }
 
     /// Palette changes apply on the next frame, so the picker click itself repaints.
     fn apply_palette(&mut self, ctx: &egui::Context) {
-        if self.applied_palette != self.s.palette {
-            self.applied_palette = self.s.palette.clone();
-            self.theme = Theme::new(&self.s.palette);
+        self.theme = Theme::new(&self.s.palette);
+        // Line widths depend on the display scale, so moving to another monitor counts too.
+        let look = Some((self.theme, ctx.pixels_per_point()));
+        if self.applied_theme != look {
+            self.applied_theme = look;
             self.theme.apply(ctx);
+        }
+        if self.s.palette == "Windows" {
+            // Follow color changes made in Windows while this window is open.
+            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
-    fn sidebar_divider(ui: &egui::Ui, ctx: &egui::Context, pal: Pal) {
-        let r = ui.max_rect();
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(egui::pos2(r.max.x + 9.0, r.min.y - 12.0), egui::pos2(r.max.x + 10.0, ctx.content_rect().max.y)),
-            0.0,
-            pal.card_border,
-        );
+    /// One pixel line on the sidebar's right edge, from the title bar to the window's end.
+    fn sidebar_divider(ui: &egui::Ui, pal: Pal) {
+        let r = ui.clip_rect();
+        let line = px::hairline(ui.ctx());
+        let right = ui.max_rect().max.x + 10.0;
+        ui.painter().rect_filled(egui::Rect::from_x_y_ranges(right - line..=right, r.y_range()), 0.0, pal.card_border);
+    }
+
+    /// One pixel line along the footer's top edge.
+    fn footer_divider(ui: &egui::Ui, pal: Pal) {
+        let r = ui.clip_rect();
+        let top = ui.max_rect().min.y - 10.0;
+        ui.painter().rect_filled(egui::Rect::from_x_y_ranges(r.x_range(), top..=top + px::hairline(ui.ctx())), 0.0, pal.card_border);
+    }
+
+    /// The scrolling part of a page. It reaches the title bar and the footer, so
+    /// cards scroll under them instead of being cut off in the open.
+    fn scroll_page(ctx: &egui::Context, pal: Pal, id: impl std::hash::Hash, add: impl FnOnce(&mut egui::Ui)) {
+        // The strip on the right keeps the scroll bar off the window border.
+        let strip = egui::Margin { right: SCROLL_STRIP, ..Default::default() };
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg).inner_margin(strip)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin { left: PAGE_MARGIN, right: PAGE_MARGIN - SCROLL_STRIP, top: 16, bottom: 12 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        add(ui)
+                    });
+            });
+        });
     }
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
         let pal = self.theme.base;
         egui::SidePanel::left("nav")
             .resizable(false)
-            .exact_width(180.0)
+            .exact_width(NAV_W)
             .show_separator_line(false)
             .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(10, 12)))
             .show(ctx, |ui| {
                 for (p, name) in PAGES {
                     if px::tab(ui, pal, self.page == p, name).clicked() {
-                        self.set_listening(None);
+                        self.set_listening(false);
                         self.page = p;
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(px::snap_len(ctx, 2.0));
                 }
-                Self::sidebar_divider(ui, ctx, pal);
+                Self::sidebar_divider(ui, pal);
             });
 
         egui::TopBottomPanel::bottom("actions")
-            .show_separator_line(true)
-            .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(20, 10)))
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.fill(pal.bg).inner_margin(egui::Margin::symmetric(PAGE_MARGIN, 10)))
             .show(ctx, |ui| {
+                Self::footer_divider(ui, pal);
                 ui.horizontal(|ui| {
                     if let Some(err) = &self.save_error {
                         ui.label(RichText::new("Not saved").color(pal.error)).on_hover_text(err);
@@ -414,8 +465,8 @@ impl UiApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if px::button(ui, self.theme.buttons, "Defaults").on_hover_text("Reset every setting to its default").clicked() {
-                            self.set_listening(None);
-                            self.hk_custom = [None; 4];
+                            self.set_listening(false);
+                            self.hk_custom = None;
                             self.s = Settings { setup_completed: self.s.setup_completed, ..Settings::default() };
                         }
                         let changed = self.s != self.original;
@@ -424,28 +475,21 @@ impl UiApp {
                             .inner
                             .on_hover_text("Go back to how everything was when this window opened");
                         if revert.clicked() {
-                            self.set_listening(None);
-                            self.hk_custom = [None; 4];
+                            self.set_listening(false);
+                            self.hk_custom = None;
                             self.s = self.original.clone();
                         }
                     });
                 });
             });
 
-        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(pal.bg).inner_margin(CONTENT_MARGIN)).show(ctx, |ui| {
-            egui::ScrollArea::vertical().id_salt(("page", self.page)).auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_width(ui.available_width() - 10.0);
-                match self.page {
-                    Page::General => self.page_general(ui),
-                    Page::Hotkeys => self.page_hotkeys(ui),
-                    Page::Screenshots => self.page_screenshots(ui),
-                    Page::Recording => self.page_recording(ui),
-                    Page::Hdr => self.page_hdr(ui),
-                    Page::Updates => self.page_updates(ui),
-                    Page::About => self.page_about(ui),
-                }
-                ui.add_space(8.0);
-            });
+        Self::scroll_page(ctx, pal, ("page", self.page), |ui| match self.page {
+            Page::General => self.page_general(ui),
+            Page::Hotkeys => self.page_hotkeys(ui),
+            Page::Screenshots => self.page_screenshots(ui),
+            Page::Recording => self.page_recording(ui),
+            Page::Hdr => self.page_hdr(ui),
+            Page::About => self.page_about(ui),
         });
     }
 }
@@ -459,11 +503,13 @@ impl eframe::App for UiApp {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
-        if self.wizard.is_none() && ctx.input(|i| i.focused) {
+        let focused = ctx.input(|i| i.focused);
+        self.reload_if_changed(focused);
+        if self.wizard.is_none() && focused {
             let hwnd = unsafe { GetForegroundWindow() };
             if !hwnd.is_invalid() && unsafe { RemovePropW(hwnd, OPEN_UPDATES) }.is_ok() {
-                self.set_listening(None);
-                self.page = Page::Updates;
+                self.set_listening(false);
+                self.page = Page::About;
                 if matches!(self.updates, updates::State::Current | updates::State::Failed(_)) {
                     self.updates = updates::State::Idle
                 }
@@ -475,10 +521,7 @@ impl eframe::App for UiApp {
         }
         self.handle_hotkey_input(ctx);
         self.apply_palette(ctx);
-        px::title_bar(ctx, self.theme.base, "HDRSnap", |size, _| {
-            // Keep the mint camera legible against the light title bar.
-            px::render_grid(&crate::icon_grid::GRID, size, |c| Some(if c == b'#' { DARK.accent } else { DARK.card }.to_array()))
-        });
+        px::title_bar(ctx, self.theme.base, "HDRSnap", |size, pal| crate::icon_grid::render(size, pal.accent.to_array()));
         if self.wizard.is_some() {
             self.wizard_ui(ctx);
         } else {
@@ -508,17 +551,15 @@ impl eframe::App for UiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.set_listening(None);
+        self.set_listening(false);
         if self.wizard.is_some() && !self.wizard_from_settings && !self.finished {
             // Closing the first-run wizard counts as "skip": don't ask again.
-            let (mut s, _) = Settings::load(&self.exe_dir);
-            s.setup_completed = true;
-            self.s = s;
+            self.s = self.saved.clone();
+            self.s.setup_completed = true;
         } else if self.wizard.is_some() || self.s == self.saved {
             return;
         }
-        let settings = self.s.clone().sanitized();
-        if save_before_exit(&settings, &self.exe_dir, |error| {
+        if save_before_exit(&self.s, &self.saved, &self.exe_dir, |error| {
             let message = format!(
                 "Could not save {}.\n{error}\n\nRetry attempts to save again. Cancel discards unsaved changes and closes the window.",
                 Settings::file_path(&self.exe_dir).display()
@@ -530,8 +571,8 @@ impl eframe::App for UiApp {
     }
 }
 
-fn save_before_exit(settings: &Settings, dir: &Path, mut retry: impl FnMut(&std::io::Error) -> bool) -> bool {
-    while let Err(error) = settings.save(dir) {
+fn save_before_exit(settings: &Settings, base: &Settings, dir: &Path, mut retry: impl FnMut(&std::io::Error) -> bool) -> bool {
+    while let Err(error) = settings.save_changes(dir, base) {
         if !retry(&error) {
             return false;
         }
@@ -548,13 +589,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hdrsnap-exit-{}-{:?}", std::process::id(), std::thread::current().id()));
         assert!(!dir.exists());
         let settings = Settings { palette: "Light".into(), ..Settings::default() };
-        assert!(!save_before_exit(&settings, &dir, |_| false));
-        assert!(save_before_exit(&settings, &dir, |_| {
+        let base = Settings::default();
+        assert!(!save_before_exit(&settings, &base, &dir, |_| false));
+        assert!(save_before_exit(&settings, &base, &dir, |_| {
             std::fs::create_dir(&dir).unwrap();
             true
         }));
         assert_eq!(Settings::load(&dir).0.palette, "Light");
         std::fs::remove_file(Settings::file_path(&dir)).unwrap();
+        std::fs::remove_file(dir.join("settings.json.lock")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
@@ -569,7 +612,7 @@ mod tests {
                 app.page = page;
                 let layouts = PALETTES.map(|palette| {
                     app.s.palette = palette.into();
-                    app.applied_palette.clear();
+                    app.applied_theme = None;
                     let ctx = egui::Context::default();
                     px::install_fonts(&ctx);
                     app.apply_palette(&ctx);
@@ -593,15 +636,69 @@ mod tests {
                 });
                 assert!(layouts[0].iter().any(|(s, _, _)| s == label));
                 assert_eq!(layouts[0], layouts[1], "{label} at scale {scale}");
+                assert_eq!(layouts[0], layouts[2], "{label} at scale {scale}");
             }
         }
     }
 
     #[test]
-    fn every_palette_has_its_own_colors() {
-        let accents: Vec<_> = PALETTES.iter().map(|n| palette_colors(n).accent).collect();
-        for (i, a) in accents.iter().enumerate() {
-            assert!(!accents[i + 1..].contains(a), "{} shares an accent", PALETTES[i]);
-        }
+    fn returning_to_the_window_keeps_changes_made_in_the_quick_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings { setup_completed: true, check_updates: false, ..Default::default() };
+        settings.save_changes(dir.path(), &Settings::default()).unwrap();
+        let mut app = UiApp::new(dir.path().to_owned(), settings.clone(), false);
+        Settings { record_microphone: true, ..settings.clone() }.save_changes(dir.path(), &settings).unwrap();
+        app.reload_if_changed(true);
+        assert!(!app.s.record_microphone); // never lost the focus
+        app.reload_if_changed(false);
+        app.reload_if_changed(true);
+        assert!(app.s.record_microphone && app.s == app.saved);
+    }
+
+    #[test]
+    fn wizard_and_delayed_exit_keep_quick_menu_audio_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = Settings { record_microphone: true, check_updates: false, ..Default::default() };
+        original.save_changes(dir.path(), &Settings::default()).unwrap();
+        let mut app = UiApp::new(dir.path().to_owned(), original.clone(), true);
+        app.s.video_fps = 30;
+        app.reload_if_changed(false);
+        let muted = Settings { record_microphone: false, ..original.clone() };
+        muted.save_changes(dir.path(), &original).unwrap();
+        app.reload_if_changed(true);
+        assert!(!app.s.record_microphone && !app.saved.record_microphone);
+        assert_eq!(app.s.video_fps, 30);
+        assert_eq!(app.saved.video_fps, 60);
+
+        // A second edit can arrive after the last focus change.
+        let tracks = Settings { audio_tracks: "separate".into(), ..muted.clone() };
+        tracks.save_changes(dir.path(), &muted).unwrap();
+        assert!(save_before_exit(&app.s, &app.saved, dir.path(), |_| false));
+        assert_eq!(Settings::load(dir.path()).0, Settings { video_fps: 30, ..tracks });
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_both_edits_and_leave_invalid_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Settings::default();
+        let barrier = std::sync::Barrier::new(2);
+        let write = |s: Settings| {
+            barrier.wait();
+            s.save_changes(dir.path(), &base).unwrap();
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| write(Settings { video_fps: 30, ..base.clone() }));
+            write(Settings { record_microphone: true, ..base.clone() });
+        });
+        assert_eq!(Settings::load(dir.path()).0, Settings { record_microphone: true, video_fps: 30, ..base.clone() });
+        let path = Settings::file_path(dir.path());
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(base.save_changes(dir.path(), &base).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
+    }
+
+    #[test]
+    fn dark_and_light_have_their_own_accents() {
+        assert_ne!(palette_colors("Dark").accent, palette_colors("Light").accent);
     }
 }
