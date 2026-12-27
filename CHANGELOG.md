@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.8.0] - 2026-12-27
+
+### Added
+- Press `Alt+F12` or right-click the tray icon to open the quick menu at the pointer. Choose a screenshot or recording, toggle the microphone or switch between mixed and separate audio tracks.
+- Hold `Shift` while dragging to select a square region.
+- The Windows theme follows your system colors. You can also add HDRSnap to the desktop right-click menu in Settings > General.
+
+### Changed
+- One customizable shortcut replaces the four capture hotkeys. While recording, press it again to stop and save.
+- Capture filenames now use the active app's name and a timestamp. Custom filename prefixes are retired.
+- New installs save screenshots to Pictures and recordings to Videos, with the recording indicator in the top right. Upgrades keep your capture folders and indicator position.
+- Update controls moved to Settings > About.
+
 ## [0.7.0] - 2026-12-27
 
 ### Added
