@@ -4,7 +4,7 @@
 use super::display::Monitor;
 use hdrsnap_core::imageio::RgbImage;
 use hdrsnap_core::tonemap::{self, HdrParams, ToneMapReport};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, Result};
 use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -69,6 +69,52 @@ pub fn duplicate_output(o5: &IDXGIOutput5, dev: &ID3D11Device, hdr: bool) -> Res
     }
 }
 
+/// A successful AcquireNextFrame must be paired with exactly one ReleaseFrame,
+/// including pointer-only updates and errors while inspecting the resource.
+struct FrameLease(IDXGIOutputDuplication);
+
+impl Drop for FrameLease {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.ReleaseFrame();
+        }
+    }
+}
+
+pub(super) struct DesktopFrame {
+    pub texture: ID3D11Texture2D,
+    _lease: FrameLease,
+}
+
+fn desktop_updated(info: &DXGI_OUTDUPL_FRAME_INFO) -> bool {
+    // A newly opened duplication can report the pointer before its first
+    // desktop present. Its texture can still be entirely uninitialized.
+    info.LastPresentTime != 0
+}
+
+/// Duplication surfaces are in native panel orientation. A mode change can
+/// invalidate the desktop coordinates between enumeration and the first frame.
+pub(super) fn matches_display(desc: &D3D11_TEXTURE2D_DESC, rotation: i32, rect: RECT) -> bool {
+    let (w, h) = if matches!(rotation, 2 | 4) { (desc.Height, desc.Width) } else { (desc.Width, desc.Height) };
+    (w as i32, h as i32) == (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+/// Poll once. A pointer update or timeout leaves the last desktop unchanged.
+pub(super) fn acquire_desktop(dup: &IDXGIOutputDuplication, timeout_ms: u32) -> Result<Option<DesktopFrame>> {
+    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+    let mut resource = None;
+    match unsafe { dup.AcquireNextFrame(timeout_ms, &mut info, &mut resource) } {
+        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+        result => result?,
+    }
+    let lease = FrameLease(dup.clone());
+    if !desktop_updated(&info) {
+        return Ok(None);
+    }
+    let Some(resource) = resource else { return Ok(None) };
+    Ok(Some(DesktopFrame { texture: resource.cast()?, _lease: lease }))
+}
+
 pub fn capture_dxgi(mon: &Monitor) -> Result<Frame> {
     let (Some(adapter), Some(output)) = (&mon.adapter, &mon.output) else {
         return Err(windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED));
@@ -97,57 +143,23 @@ pub fn capture_dxgi(mon: &Monitor) -> Result<Frame> {
         };
         let dup_desc = dup.GetDesc();
 
-        let mut staging: Option<ID3D11Texture2D> = None;
+        // The caller retries twice before using GDI. Bound the total wait
+        // even when the only activity is a continuous stream of mouse events.
+        let deadline = Instant::now() + Duration::from_millis(750);
+        let frame = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(windows::core::Error::from_hresult(DXGI_ERROR_WAIT_TIMEOUT));
+            }
+            if let Some(frame) = acquire_desktop(&dup, remaining.as_millis().clamp(1, 250) as u32)? {
+                break frame;
+            }
+        };
         let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
-        let mut got = false;
-        for attempt in 0..12 {
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut res: Option<IDXGIResource> = None;
-            // After creating a duplication the first frame normally arrives
-            // immediately; keep waiting a bit in case the GPU was idle.
-            let timeout = if got { 50 } else { 250 };
-            match dup.AcquireNextFrame(timeout, &mut info, &mut res) {
-                Ok(()) => {}
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    if got {
-                        break;
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e),
-            }
-            let tex: ID3D11Texture2D = res.unwrap().cast()?;
-            if staging.is_none() {
-                tex.GetDesc(&mut tex_desc);
-                let sd = D3D11_TEXTURE2D_DESC {
-                    Width: tex_desc.Width,
-                    Height: tex_desc.Height,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: tex_desc.Format,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_STAGING,
-                    BindFlags: 0,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                    MiscFlags: 0,
-                };
-                let mut t = None;
-                device.CreateTexture2D(&sd, None, Some(&mut t))?;
-                staging = t;
-            }
-            ctx.CopyResource(staging.as_ref().unwrap(), &tex);
-            let _ = dup.ReleaseFrame();
-            got = true;
-            // A frame with a real present is a complete desktop image. If the
-            // first one only carried a mouse update, grab one more if available.
-            if info.LastPresentTime != 0 || attempt > 0 {
-                break;
-            }
+        frame.texture.GetDesc(&mut tex_desc);
+        if !matches_display(&tex_desc, dup_desc.Rotation.0, mon.rect) {
+            return Err(windows::core::Error::from_hresult(DXGI_ERROR_ACCESS_LOST));
         }
-        if !got {
-            return Err(windows::core::Error::from_hresult(DXGI_ERROR_WAIT_TIMEOUT));
-        }
-        let staging = staging.unwrap();
         if mon.hdr && tex_desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT {
             // 8-bit frame from an HDR monitor: already clipped by DXGI and
             // can't be tone mapped correctly. Let the caller retry.
@@ -155,6 +167,22 @@ pub fn capture_dxgi(mon: &Monitor) -> Result<Frame> {
             return Err(windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED));
         }
 
+        let sd = D3D11_TEXTURE2D_DESC {
+            Width: tex_desc.Width,
+            Height: tex_desc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: tex_desc.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging = None;
+        device.CreateTexture2D(&sd, None, Some(&mut staging))?;
+        let staging = staging.unwrap();
+        ctx.CopyResource(&staging, &frame.texture);
+        drop(frame);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         let w = tex_desc.Width as usize;
@@ -355,29 +383,33 @@ pub fn capture_monitors(monitors: &[&Monitor], opts: &CaptureOptions) -> Result<
             // a few fresh duplications first (they fail for a moment while
             // windows switch between composed and full screen presentation).
             let retry = |_| {
-                std::thread::sleep(std::time::Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(150));
                 capture_dxgi(m)
             };
             capture_dxgi(m).or_else(retry).or_else(retry).map(|f| (f, "DXGI")).or_else(|e| {
+                // BitBlt on stale bounds can succeed with a partially black image.
+                let current = super::display::enumerate()?;
+                if !current.iter().any(|item| item.device_name == m.device_name && item.rect == m.rect) {
+                    return Err(windows::core::Error::from_hresult(DXGI_ERROR_ACCESS_LOST));
+                }
                 crate::log!("{}: Desktop Duplication failed ({e}), falling back to GDI", m.device_name);
                 capture_gdi(&m.rect).map(|f| (f, "GDI"))
             })
         };
         match res {
-            Ok((frame, method)) => frames.push(Some((frame, method, t.elapsed().as_millis()))),
+            Ok((frame, method)) => frames.push((frame, method, t.elapsed().as_millis())),
             Err(e) => {
-                // Leave this monitor black rather than losing the others.
-                crate::log!("{}: capture failed ({e}), leaving it black", m.device_name);
-                frames.push(None);
+                // Never pass a fabricated black monitor to the selector or the encoder.
+                crate::log!("{}: capture failed ({e})", m.device_name);
+                return Err(e);
             }
         }
     }
-    if frames.iter().all(Option::is_none) {
+    if frames.is_empty() {
         return Err(windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED));
     }
 
-    for (m, entry) in monitors.iter().zip(frames) {
-        let Some((frame, method, grab_ms)) = entry else { continue };
+    for (m, (frame, method, grab_ms)) in monitors.iter().zip(frames) {
         let t = Instant::now();
         let ox = (m.rect.left - left) as usize;
         let oy = (m.rect.top - top) as usize;
@@ -409,4 +441,32 @@ pub fn capture_monitors(monitors: &[&Monitor], opts: &CaptureOptions) -> Result<
     }
 
     Ok(Capture { image, origin: (left, top), monitors: results })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_bounds_must_match_the_rotated_surface() {
+        let desc = D3D11_TEXTURE2D_DESC { Width: 1920, Height: 1080, ..Default::default() };
+        let landscape = RECT { left: -1920, top: -80, right: 0, bottom: 1000 };
+        let portrait = RECT { left: 20, top: 0, right: 1100, bottom: 1920 };
+        for rotation in 1..=4 {
+            assert_eq!(matches_display(&desc, rotation, landscape), matches!(rotation, 1 | 3));
+            assert_eq!(matches_display(&desc, rotation, portrait), matches!(rotation, 2 | 4));
+            assert!(!matches_display(&desc, rotation, RECT { right: 800, ..landscape }));
+        }
+    }
+
+    #[test]
+    fn only_desktop_presents_provide_an_image() {
+        let pointer = DXGI_OUTDUPL_FRAME_INFO { LastMouseUpdateTime: 42, ..Default::default() };
+        let present = DXGI_OUTDUPL_FRAME_INFO { LastPresentTime: 43, AccumulatedFrames: 1, ..Default::default() };
+        let both = DXGI_OUTDUPL_FRAME_INFO { LastMouseUpdateTime: 44, ..present };
+        assert!(!desktop_updated(&DXGI_OUTDUPL_FRAME_INFO::default()));
+        assert!(!desktop_updated(&pointer));
+        assert!(desktop_updated(&present));
+        assert!(desktop_updated(&both));
+    }
 }

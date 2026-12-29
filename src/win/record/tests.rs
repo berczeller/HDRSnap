@@ -22,6 +22,104 @@ fn config(root: &Path, ext: &str, ffmpeg: PathBuf) -> RecordConfig {
     }
 }
 
+/// Check a known white patch instead of assuming that a user's desktop is bright.
+/// The short, silent clips exist only in the test's temporary directory.
+#[test]
+#[ignore = "shows a white square and captures the live desktop, requires DXGI and bundled FFmpeg"]
+fn live_desktop_startup() {
+    use crate::win::capture::{capture_monitors, CaptureOptions};
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::{Dwm::DwmFlush, Gdi::UpdateWindow};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    struct Marker(HWND);
+    impl Drop for Marker {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0).unwrap() };
+        }
+    }
+    let monitors = display::enumerate().unwrap();
+    let mon = monitors.iter().find(|m| m.rect.left == 0 && m.rect.top == 0).unwrap();
+    let (x, y) = (mon.width() / 2, mon.height() / 2);
+    let _marker = unsafe {
+        let white_rect = WINDOW_STYLE(6); // SS_WHITERECT
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP | WS_VISIBLE | white_rect,
+            x - 48,
+            y - 48,
+            96,
+            96,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        UpdateWindow(hwnd).ok().unwrap();
+        DwmFlush().unwrap();
+        Marker(hwnd)
+    };
+    let opts = CaptureOptions { force_gdi: false, keep_raw_hdr: false, params: Default::default() };
+    for _ in 0..4 {
+        let cap = capture_monitors(&[mon], &opts).unwrap();
+        assert_eq!(cap.monitors[0].method, "DXGI");
+        let patch = cap.image.crop(x as usize - 8, y as usize - 8, 16, 16);
+        assert!(patch.data.iter().all(|&v| v > 100), "missing screenshot marker");
+    }
+    let region = RECT { left: x - 320, top: y - 180, right: x + 320, bottom: y + 180 };
+    for rect in [mon.rect, region] {
+        let temp = tempfile::tempdir().unwrap();
+        let ffmpeg = PathBuf::from("vendor/ffmpeg/ffmpeg.exe").canonicalize().unwrap();
+        let mut cfg = config(temp.path(), "mp4", ffmpeg.clone());
+        cfg.device_name.clone_from(&mon.device_name);
+        cfg.region = rect;
+        cfg.settings.record_system_audio = false;
+        cfg.settings.record_microphone = false;
+        cfg.settings.record_cursor = false;
+        cfg.settings.record_indicator = "off".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (rec, _) = start(
+            cfg,
+            mon.rect,
+            Box::new(move |r| {
+                let _ = tx.send(r);
+            }),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if rec.done.load(Ordering::Acquire)
+                || matches!(rec.status.lock().unwrap().phase, Phase::Capturing(t) if t.elapsed() >= Duration::from_millis(450))
+            {
+                break;
+            }
+            if Instant::now() > deadline {
+                rec.stop();
+                panic!("recording startup timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        rec.stop();
+        let result = rx.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+        assert_eq!(result.method, "DXGI");
+        let decoded = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(result.path)
+            .args(["-an", "-vf", "crop=16:16,format=gray", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        let (patches, remainder) = decoded.stdout.as_chunks::<256>();
+        assert!(decoded.status.success() && patches.len() >= 2 && remainder.is_empty());
+        for (i, patch) in patches.iter().enumerate() {
+            assert!(patch.iter().all(|&v| v > 100), "missing marker in frame {i} of {rect:?}");
+        }
+        println!("{rect:?}: verified {} frames via {}", patches.len(), result.encoder);
+    }
+}
+
 #[test]
 #[ignore = "requires the bundled FFmpeg"]
 fn synthetic_recordings() {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::win::capture::{acquire_desktop, matches_display, DesktopFrame};
 // GPU path
 
 struct Dup {
@@ -22,66 +23,45 @@ impl Dup {
         self.lost_since.get_or_insert_with(Instant::now);
     }
 
-    /// Wait up to `ms` for a new desktop frame. Returns the texture if one
-    /// arrived (call `release` after copying). While duplication is lost
+    /// Wait up to `ms` for a new desktop frame. While duplication is lost
     /// (UAC prompt, lock screen, mode switch) it keeps retrying and returns
     /// None. Timestamps hold the last image until capture resumes.
-    fn acquire(&mut self, ms: u32) -> windows::core::Result<Option<ID3D11Texture2D>> {
-        unsafe {
-            if self.dup.is_none() {
-                match duplicate_output(&self.output, &self.dev, self.hdr).map(|(d, _)| d) {
-                    Ok(d) => {
-                        self.dup = Some(d);
-                    }
-                    Err(e) => {
-                        let since = *self.lost_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() > Duration::from_secs(120) {
-                            return Err(e); // give up after two minutes
-                        }
-                        std::thread::sleep(Duration::from_millis(ms.clamp(1, 50) as u64));
-                        return Ok(None);
-                    }
+    fn acquire(&mut self, ms: u32) -> windows::core::Result<Option<DesktopFrame>> {
+        if self.dup.is_none() {
+            match duplicate_output(&self.output, &self.dev, self.hdr).map(|(d, _)| d) {
+                Ok(d) => {
+                    self.dup = Some(d);
                 }
-            }
-            let dup = self.dup.as_ref().unwrap();
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut res = None;
-            match dup.AcquireNextFrame(ms, &mut info, &mut res) {
-                // (A mouse-only update still carries the full desktop image.)
-                Ok(()) => match res {
-                    Some(r) => {
-                        if self.lost_since.take().is_some() {
-                            log!("desktop duplication restored");
-                        }
-                        Ok(Some(r.cast()?))
+                Err(e) => {
+                    let since = *self.lost_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(120) {
+                        return Err(e); // give up after two minutes
                     }
-                    None => {
-                        let _ = dup.ReleaseFrame();
-                        Ok(None)
-                    }
-                },
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
-                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_INVALID_CALL => {
-                    log!("desktop duplication lost ({e}), retrying");
-                    self.dup = None; // release before re-creating
-                    self.lost_since.get_or_insert_with(Instant::now);
-                    Ok(None)
+                    std::thread::sleep(Duration::from_millis(ms.clamp(1, 50) as u64));
+                    return Ok(None);
                 }
-                Err(e) => Err(e),
             }
         }
-    }
-
-    fn release(&self) {
-        if let Some(d) = &self.dup {
-            unsafe {
-                let _ = d.ReleaseFrame();
+        let dup = self.dup.as_ref().unwrap();
+        match acquire_desktop(dup, ms) {
+            Ok(frame) => {
+                if frame.is_some() && self.lost_since.take().is_some() {
+                    log!("desktop duplication restored");
+                }
+                Ok(frame)
             }
+            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code() == DXGI_ERROR_INVALID_CALL => {
+                log!("desktop duplication lost ({e}), retrying");
+                self.dup = None; // release before re-creating
+                self.lost_since.get_or_insert_with(Instant::now);
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
     }
 
     fn rotation(&self) -> i32 {
-        self.dup.as_ref().map(|d| unsafe { d.GetDesc().Rotation.0 }).unwrap_or(1)
+        self.dup.as_ref().map(|d| unsafe { d.GetDesc().Rotation.0.clamp(1, 4) }).unwrap_or(1)
     }
 }
 
@@ -138,7 +118,6 @@ pub(super) fn record_gpu(
     let adapter: IDXGIAdapter = mon.adapter.as_ref().ok_or_else(|| RecordError::Setup("adapter lost".into()))?.cast().map_err(setup)?;
     let (dev, ctx) = gpu::create_device(Some(&adapter)).map_err(setup)?;
     let mut dup = Dup::new(mon.output.as_ref().ok_or_else(|| RecordError::Setup("output lost".into()))?, &dev, mon.hdr).map_err(setup)?;
-    let rotation = dup.rotation().clamp(1, 4);
 
     // First frame tells us format + size.
     let t0 = Instant::now();
@@ -150,12 +129,11 @@ pub(super) fn record_gpu(
             return Err(RecordError::Capture("Recording cancelled".into()));
         }
         if let Some(t) = dup.acquire(100).map_err(setup)? {
-            unsafe { t.GetDesc(&mut desc) };
+            unsafe { t.texture.GetDesc(&mut desc) };
             if !mon.hdr || desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || t0.elapsed() > Duration::from_millis(1500) {
                 break t;
             }
             log!("first frame is 8-bit on an HDR monitor (format {}), re-creating the duplication", desc.Format.0);
-            dup.release();
             drop(t);
             dup.reset();
         }
@@ -163,6 +141,10 @@ pub(super) fn record_gpu(
             return Err(RecordError::Setup("no frame from Desktop Duplication".into()));
         }
     };
+    let rotation = dup.rotation();
+    if !matches_display(&desc, rotation, mon.rect) {
+        return Err(RecordError::Capture("Display mode changed".into()));
+    }
     let mut is_hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
     if mon.hdr && !is_hdr {
         log!("warning: recording an HDR monitor from 8-bit frames, colours may be clipped");
@@ -173,8 +155,7 @@ pub(super) fn record_gpu(
     if is_hdr && !conv.has_histogram() {
         log!("histogram shader unavailable: highlight roll-off disabled for this recording");
     }
-    unsafe { ctx.CopyResource(conv.source(), &first) };
-    dup.release();
+    unsafe { ctx.CopyResource(conv.source(), &first.texture) };
     drop(first);
 
     let job = EncodeJob {
@@ -229,9 +210,8 @@ pub(super) fn record_gpu(
         match dup.acquire(0) {
             Ok(Some(t)) => {
                 let mut d = D3D11_TEXTURE2D_DESC::default();
-                unsafe { t.GetDesc(&mut d) };
-                if d.Width != desc.Width || d.Height != desc.Height {
-                    dup.release();
+                unsafe { t.texture.GetDesc(&mut d) };
+                if d.Width != desc.Width || d.Height != desc.Height || dup.rotation() != rotation {
                     // Resolution / rotation changed: keep what we have so far.
                     error = Some("Display mode changed".into());
                     break;
@@ -244,7 +224,6 @@ pub(super) fn record_gpu(
                         // was switched off): convert from the new format.
                         log!("capture format changed {} -> {}, rebuilding the converter", desc.Format.0, d.Format.0);
                         if let Err(e) = drain(&mut conv, &mut pending, &mut sink) {
-                            dup.release();
                             error = Some(e);
                             break;
                         }
@@ -252,13 +231,11 @@ pub(super) fn record_gpu(
                         conv = match Converter::new(&dev, &ctx, d.Format, d.Width, d.Height, w, h, mode) {
                             Ok(c) => c,
                             Err(e) => {
-                                dup.release();
                                 error = Some(format!("GPU: {e}"));
                                 break;
                             }
                         };
-                        unsafe { ctx.CopyResource(conv.source(), &t) };
-                        dup.release();
+                        unsafe { ctx.CopyResource(conv.source(), &t.texture) };
                         desc.Format = d.Format;
                         is_hdr = hdr_frame;
                         params.b[3] = is_hdr as i32;
@@ -269,7 +246,6 @@ pub(super) fn record_gpu(
                         // duplication to BGRA8 (clipped). Repeat the last good
                         // frame and ask for an FP16 duplication again.
                         log!("8-bit frame from an HDR monitor (format {}), re-creating the duplication", d.Format.0);
-                        dup.release();
                         drop(t);
                         dup.reset();
                     }
@@ -277,8 +253,7 @@ pub(super) fn record_gpu(
                     continue;
                 }
                 format_mismatch = None;
-                unsafe { ctx.CopyResource(conv.source(), &t) };
-                dup.release();
+                unsafe { ctx.CopyResource(conv.source(), &t.texture) };
             }
             Ok(None) if skip_lost_frame(dup.lost_since, status) => {
                 sink.recycle(buf);
@@ -397,4 +372,23 @@ fn loss_holds_video_and_warns_once_but_static_desktops_continue() {
     assert!(skip_lost_frame(lost, &status));
     assert!(!skip_lost_frame(None, &status));
     assert_eq!(status.lock().unwrap().warnings.len(), 1);
+}
+
+#[test]
+#[ignore = "requires a live DXGI desktop"]
+fn live_duplication_recovery() {
+    let monitors = display::enumerate().unwrap();
+    let mon = &monitors[0];
+    let adapter = mon.adapter.as_ref().unwrap().cast().unwrap();
+    let (dev, _ctx) = gpu::create_device(Some(&adapter)).unwrap();
+    let mut dup = Dup::new(mon.output.as_ref().unwrap(), &dev, mon.hdr).unwrap();
+    for _ in 0..4 {
+        dup.reset();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while dup.acquire(100).unwrap().is_none() {
+            assert!(dup.lost_since.is_some(), "a pointer update ended recovery");
+            assert!(Instant::now() < deadline, "desktop did not recover");
+        }
+        assert!(dup.lost_since.is_none());
+    }
 }

@@ -327,7 +327,8 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
     let s = &cfg.settings;
     let mut monitors = find_monitor(&cfg.device_name)?;
     let mon = monitors.iter().find(|m| m.device_name == cfg.device_name).ok_or("monitor disappeared")?;
-    let region = fit_region(cfg.region, &mon.rect);
+    let bounds = mon.rect;
+    let region = fit_region(cfg.region, &bounds);
     if region.right <= region.left || region.bottom <= region.top {
         return Err("recording region outside display".into());
     }
@@ -350,12 +351,21 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
     let log_path = cfg.exe_dir.join("ffmpeg.log");
 
     let mut audio = AudioSession::new(start_audio(cfg, container, status), audio_path.clone());
+    // Encoder probes and duplication retries can outlive a display mode change.
+    // BitBlt can succeed with black pixels outside the new desktop bounds.
+    let start_gdi = |audio: &mut AudioSession| -> Recorded {
+        let current = display::enumerate().map_err(|e| format!("displays: {e}"))?;
+        if !current.iter().any(|m| m.device_name == cfg.device_name && m.rect == bounds) {
+            return Err(RecordError::Capture("Display mode changed".into()));
+        }
+        record_gdi(cfg, region, fps, &encoder, container, &encode_path, &log_path, stop, audio, status)
+    };
     let use_gdi = s.capture_method == "gdi" || mon.output.is_none();
     let outcome = if use_gdi {
         if mon.output.is_none() {
             log!("warning: no DXGI output for {}, recording via GDI (HDR monitors will look clipped)", mon.device_name);
         }
-        record_gdi(cfg, region, fps, &encoder, container, &encode_path, &log_path, stop, &mut audio, status)
+        start_gdi(&mut audio)
     } else {
         // Desktop Duplication can refuse to start for a moment while windows
         // switch between composed and full screen presentation (minimise,
@@ -369,6 +379,9 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
                 return Err("Recording cancelled".into());
             }
             let mon = monitors.iter().find(|m| m.device_name == cfg.device_name).ok_or("monitor disappeared")?;
+            if mon.rect != bounds {
+                return Err("Display mode changed".into());
+            }
             match record_gpu(cfg, mon, region, fps, &encoder, container, &encode_path, &log_path, stop, &mut audio, status) {
                 Err(RecordError::Setup(e)) if t0.elapsed() < Duration::from_secs(4) && !stop.load(Ordering::SeqCst) => {
                     log!("Desktop Duplication not ready ({}), retry {attempt}", e);
@@ -378,7 +391,7 @@ fn run(cfg: &RecordConfig, stop: &AtomicBool, status: &Shared) -> Result<RecordR
                 }
                 Err(RecordError::Setup(e)) => {
                     log!("warning: GPU recording unavailable ({}), using GDI{}", e, if mon.hdr { " (HDR will look clipped)" } else { "" });
-                    break record_gdi(cfg, region, fps, &encoder, container, &encode_path, &log_path, stop, &mut audio, status);
+                    break start_gdi(&mut audio);
                 }
                 r => break r,
             }
