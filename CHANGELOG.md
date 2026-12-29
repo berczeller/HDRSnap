@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. The format follows Keep a Changelog and the project uses Semantic Versioning.
 
+## [0.8.1] - 2026-12-29
+
+### Fixed
+- Screenshots and region previews could appear black, and recordings could start with a black frame. HDRSnap now waits for a desktop image when capture starts or reconnects.
+- If a display changes size or becomes unavailable during setup, HDRSnap checks the capture area again and reports a failure if it can't capture the selected display.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added
